@@ -265,6 +265,9 @@ impl Core {
 
         let samples = buf.map(|b| std::mem::take(&mut *b.lock().unwrap())).unwrap_or_default();
         let cfg = self.config();
+        // A recording that is dead air throughout trims to nothing, so it
+        // takes the too-short path below even with VAD off.
+        let samples = audio::trim_silence(samples, cfg.sample_rate);
         let too_short = (samples.len() as f32) < cfg.sample_rate as f32 * MIN_RECORDING_SECS;
         if too_short || (cfg.vad_enabled && !speech_detected) {
             // Nothing worth a paid API call or a history row: Whisper tends
@@ -994,6 +997,8 @@ async fn transcribe_with_retry(
             cfg.active_model(),
             cfg.active_language(),
             cfg.active_prompt().as_deref(),
+            // Groq supports verbose_json; custom servers may not.
+            cfg.provider == "groq",
             wav.to_vec(),
         )
         .await

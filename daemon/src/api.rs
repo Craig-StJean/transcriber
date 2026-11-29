@@ -99,6 +99,11 @@ fn truncate(s: &str, max_chars: usize) -> String {
 /// `prompt` is Whisper's spelling/style hint (see `AppConfig::active_prompt`).
 /// It is capped at 224 tokens upstream and silently truncated beyond that, so
 /// callers should budget for the limit rather than relying on the API to say so.
+///
+/// With `verbose` the request asks for `verbose_json`, and segments Whisper
+/// made up are dropped (see `drop_hallucinated_segments`). Not every
+/// OpenAI-compatible server supports that format, so it is opt-in.
+#[allow(clippy::too_many_arguments)]
 pub async fn transcribe(
     client: &reqwest::Client,
     api_url: &str,
@@ -106,6 +111,7 @@ pub async fn transcribe(
     model: &str,
     language: Option<&str>,
     prompt: Option<&str>,
+    verbose: bool,
     wav_bytes: Vec<u8>,
 ) -> Result<String> {
     let file_part = multipart::Part::bytes(wav_bytes)
@@ -124,6 +130,10 @@ pub async fn transcribe(
         form = form.text("prompt", p.to_string());
     }
 
+    if verbose {
+        form = form.text("response_format", "verbose_json");
+    }
+
     let response = client
         .post(api_url)
         .bearer_auth(api_key)
@@ -135,10 +145,55 @@ pub async fn transcribe(
         .json::<serde_json::Value>()
         .await?;
 
+    if let Some(text) = drop_hallucinated_segments(&response) {
+        return Ok(text);
+    }
     response["text"]
         .as_str()
         .map(|s| s.trim().to_string())
         .ok_or_else(|| anyhow!("missing 'text' field in API response: {response}"))
+}
+
+/// Whisper decodes in 30-second windows. Given a window with no speech in it
+/// (silence, or the last sliver of audio past a window boundary) it often
+/// emits a stock phrase from its subtitle training data, "www.feyyaz.tv" or
+/// "Thank you.", with no timestamps. The segment then spans the whole window
+/// and so runs past the end of the audio, or covers exactly 30 s while
+/// holding a handful of words. Real speech does neither, so a genuinely
+/// spoken "thank you" keeps its own short timestamps and stays in.
+///
+/// Groq's `no_speech_prob` is 0 on these, so it can't be used instead.
+///
+/// Returns the transcript rebuilt from the kept segments, or `None` when the
+/// response has no segments (plain `json`) or nothing was dropped.
+fn drop_hallucinated_segments(response: &serde_json::Value) -> Option<String> {
+    /// Seconds a segment may overrun the audio: timestamps are 20 ms
+    /// granular, and a 30 s window is reported as 29.98 s.
+    const OVERRUN_SLACK:     f64   = 0.5;
+    const FULL_WINDOW_SECS:  f64   = 29.5;
+    /// 30 s of real speech is 60+ words; the stock phrases are a few.
+    const FULL_WINDOW_WORDS: usize = 15;
+
+    let duration = response["duration"].as_f64()?;
+    let segments = response["segments"].as_array()?;
+    let mut dropped = false;
+    let kept: Vec<&str> = segments
+        .iter()
+        .filter_map(|seg| {
+            let text  = seg["text"].as_str()?;
+            let start = seg["start"].as_f64()?;
+            let end   = seg["end"].as_f64()?;
+            let fake = end > duration + OVERRUN_SLACK
+                || (end - start >= FULL_WINDOW_SECS && text.split_whitespace().count() < FULL_WINDOW_WORDS);
+            if fake {
+                tracing::info!("dropping hallucinated segment {start:.2}-{end:.2} s of {duration:.2} s: {text:?}");
+                dropped = true;
+                return None;
+            }
+            Some(text.trim())
+        })
+        .collect();
+    dropped.then(|| kept.join(" ").trim().to_string())
 }
 
 /// Run `transcript` through an OpenAI-compatible chat-completions endpoint with
@@ -208,6 +263,51 @@ mod tests {
         assert!(err(503, "").is_retryable());
         assert!(!err(401, "").is_retryable());
         assert!(!err(413, "").is_retryable());
+    }
+
+    fn seg(start: f64, end: f64, text: &str) -> serde_json::Value {
+        serde_json::json!({ "start": start, "end": end, "text": text })
+    }
+
+    // Segment shapes below are from real Groq responses.
+
+    #[test]
+    fn a_trailing_subtitle_credit_is_dropped() {
+        let r = serde_json::json!({
+            "duration": 60.736,
+            "segments": [seg(0.0, 26.0, " On the books page."), seg(57.02, 59.84, " Then the historical ones."),
+                         seg(60.0, 89.98, " www.feyyaz.tv")],
+        });
+        assert_eq!(drop_hallucinated_segments(&r).as_deref(), Some("On the books page. Then the historical ones."));
+    }
+
+    #[test]
+    fn a_window_of_silence_is_dropped_even_inside_the_audio() {
+        let r = serde_json::json!({
+            "duration": 70.0,
+            "segments": [seg(0.0, 7.0, " Testing."), seg(30.0, 59.98, " Thank you."), seg(60.0, 64.0, " More.")],
+        });
+        assert_eq!(drop_hallucinated_segments(&r).as_deref(), Some("Testing. More."));
+    }
+
+    #[test]
+    fn a_spoken_thank_you_is_kept() {
+        let r = serde_json::json!({
+            "duration": 13.2,
+            "segments": [seg(0.0, 11.4, " That's all for now."), seg(11.4, 12.6, " Thank you.")],
+        });
+        assert_eq!(drop_hallucinated_segments(&r), None, "nothing dropped, so the API's own text is used");
+    }
+
+    #[test]
+    fn plain_json_responses_are_left_alone() {
+        assert_eq!(drop_hallucinated_segments(&serde_json::json!({ "text": "hi" })), None);
+    }
+
+    #[test]
+    fn an_all_hallucinated_response_comes_back_empty() {
+        let r = serde_json::json!({ "duration": 3.39, "segments": [seg(0.0, 29.98, " www.feyyaz.tv")] });
+        assert_eq!(drop_hallucinated_segments(&r).as_deref(), Some(""));
     }
 
     #[test]

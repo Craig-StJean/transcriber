@@ -38,6 +38,8 @@ The daemon is the core — it owns all state, runs as a systemd user service, an
 - Every `StartRecording`/`Cancel` bumps a session *generation*; background tasks only emit signals, write history or change state while their generation is current. That is what makes Cancel silent and stops a stale pipeline clobbering a newer recording. Keep new async work gated on it.
 - `StopRecording`, VAD (voice activity detection) auto-stop after ~1.5 s silence, and the `max_recording_secs` cap all go through one `stop()` that compare-and-sets out of Recording, so only one of them wins.
 - Empty recordings (< 0.3 s, or no speech seen with VAD on) go straight to Idle with no API call and no history row.
+- Leading/trailing silence is trimmed before sending (`audio::trim_silence`), so an all-silent recording counts as empty even with VAD off.
+- Whisper invents text for windows with no speech (`www.feyyaz.tv`, "Thank you."). With Groq the request uses `verbose_json` and `api::drop_hallucinated_segments` drops segments that run past the audio's end or span a whole 30 s window with only a few words; Groq's `no_speech_prob` is always 0, so don't rely on it.
 
 ### Data Paths
 

@@ -159,6 +159,35 @@ impl LinearResampler {
     }
 }
 
+/// Frames quieter than this RMS (about -50 dBFS) count as silence for trimming.
+/// Noise-suppressed mics read exact zero between words and speech sits around
+/// 0.01–0.08, so this only cuts what is really dead air; an open laptop mic's
+/// room noise sits above it, which just means nothing gets trimmed.
+const TRIM_SILENCE_RMS: f32 = 0.003;
+/// Audio kept either side of the speech, so soft word onsets and tails survive.
+const TRIM_PAD_SECS: f32 = 0.4;
+
+/// Cut leading and trailing silence; empty if there is no sound at all.
+///
+/// Whisper makes text up out of dead air: "Thank you.", or a subtitle
+/// credit like "www.feyyaz.tv" when the audio ends just past one of its
+/// 30-second windows. Not sending the silence removes most of the chances.
+pub fn trim_silence(mut samples: Vec<f32>, sample_rate: u32) -> Vec<f32> {
+    let frame = (sample_rate as usize * 3 / 100).max(1); // 30 ms
+    let loud = |c: &[f32]| (c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32).sqrt() >= TRIM_SILENCE_RMS;
+    let frames: Vec<bool> = samples.chunks(frame).map(loud).collect();
+    let (Some(first), Some(last)) = (frames.iter().position(|&l| l), frames.iter().rposition(|&l| l)) else {
+        samples.clear();
+        return samples;
+    };
+    let pad   = (sample_rate as f32 * TRIM_PAD_SECS) as usize;
+    let start = (first * frame).saturating_sub(pad);
+    let end   = ((last + 1) * frame + pad).min(samples.len());
+    samples.truncate(end);
+    samples.drain(..start);
+    samples
+}
+
 /// Encode a slice of f32 PCM samples as a 16-bit mono WAV in memory.
 ///
 /// The WAV bytes are returned as a `Vec<u8>` ready to POST directly to the
@@ -217,6 +246,32 @@ mod tests {
         for (k, s) in out.iter().enumerate() {
             assert!((s - (2 * k) as f32).abs() < 1e-3, "sample {k} = {s}");
         }
+    }
+
+    #[test]
+    fn trim_keeps_speech_plus_padding() {
+        let rate = 16_000;
+        // Lengths are whole 30 ms frames (480 samples) so the cut is exact.
+        let mut s = vec![0.0f32; 480 * 64];            // ~2 s silence
+        s.extend(std::iter::repeat_n(0.05, 480 * 20)); // 0.6 s "speech"
+        s.extend(vec![0.0; 480 * 100]);                // 3 s silence
+        let t = trim_silence(s, rate as u32);
+        let pad = (rate as f32 * TRIM_PAD_SECS) as usize;
+        assert_eq!(t.len(), 480 * 20 + 2 * pad);
+        assert_eq!(t[pad], 0.05);
+        assert_eq!(t[pad - 1], 0.0);
+    }
+
+    #[test]
+    fn trim_of_pure_silence_is_empty() {
+        assert!(trim_silence(vec![0.00005; 32_000], 16_000).is_empty());
+        assert!(trim_silence(Vec::new(), 16_000).is_empty());
+    }
+
+    #[test]
+    fn trim_leaves_noisy_audio_alone() {
+        let s: Vec<f32> = (0..16_000).map(|i| if i % 2 == 0 { 0.01 } else { -0.01 }).collect();
+        assert_eq!(trim_silence(s.clone(), 16_000), s);
     }
 
     #[test]
