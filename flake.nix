@@ -66,7 +66,10 @@
         buildInputs = with pkgs; [
           # daemon: audio capture via cpal → ALSA backend.
           alsa-lib
-          # daemon: rusqlite is bundled (no system libsqlite3 needed).
+          # daemon: rusqlite. Its `bundled` feature no longer applies under
+          # NixOS 26.11, whose cargo setup hook sets
+          # LIBSQLITE3_SYS_USE_PKG_CONFIG=1 and so links the system library.
+          sqlite
 
           # overlay + settings: GTK4 stack.
           gtk4
