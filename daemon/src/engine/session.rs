@@ -12,13 +12,16 @@ use transcriber_core::session::{SessionId, State};
 
 use super::{blocking, say, Engine, Unsettled, MIN_KEPT_SECS};
 use crate::audio::{speech, spool};
-use crate::history::{now, Entry, New, Status};
+use crate::history::{now, Encoded, Entry, New, Status};
 use crate::pipeline::{self, Transcript};
 use crate::providers::{StreamEvent, StreamRequest};
 use crate::recorder::{self, Control, Plan, Recording, Report, Segment};
 
 /// Recordings shorter than this are accidental key presses.
 pub const MIN_SECS: f32 = 0.3;
+/// Digital silence for this long means a muted microphone. A shorter one may
+/// just not have picked anything up yet.
+const MUTED_MS: i64 = 2000;
 /// The recorder gives up on opening a microphone before this, unless the
 /// sound server hangs.
 const OPEN_LIMIT: Duration = Duration::from_secs(10);
@@ -58,6 +61,12 @@ impl<T> Drop for Task<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// Start encoding a recording for the history.
+fn encode(recording: &Arc<Recording>) -> JoinHandle<Encoded> {
+    let recording = recording.clone();
+    tokio::task::spawn_blocking(move || Encoded::new(&recording.samples, recording.rate))
 }
 
 /// Transcribing segments while recording goes on.
@@ -234,13 +243,14 @@ impl Session {
         if self.engine.is_closing() {
             return; // The next run picks the file up.
         }
+        let recording = Arc::new(recording);
         if cancelled {
-            self.keep_cancelled(&recording).await;
+            self.keep_cancelled(&recording, None).await;
             return;
         }
         // The microphone may have given out before anyone asked to stop.
         self.engine.stop(Some(self.id), "the microphone stopped working");
-        self.finish(Arc::new(recording), stream, segments).await;
+        self.finish(recording, stream, segments).await;
     }
 
     fn announce_recording(&self) {
@@ -288,11 +298,16 @@ impl Session {
             self.drop_spool().await;
             match &recording.lost {
                 Some(why) => self.engine.fail(self.id, format!("Microphone: {why}. Check that it is connected, or choose another one in Settings.")),
-                None      => self.no_speech(),
+                None if blank && millis(recording.at_stop, recording.rate) >= MUTED_MS => self.engine.fail(
+                    self.id, "The microphone sent only silence. Check that it isn't muted, or choose another one in Settings.".into(),
+                ),
+                None => self.no_speech(),
             };
             return;
         }
 
+        // Done by the time there is a text to save, so it costs no waiting.
+        let mut encoded = Some(encode(&recording));
         let mut signal = self.cancelled.clone();
         let result = tokio::select! {
             biased;
@@ -301,7 +316,7 @@ impl Session {
         };
         let kept = match result {
             None => {
-                self.keep_cancelled(&recording).await;
+                self.keep_cancelled(&recording, encoded).await;
                 return;
             }
             Some(Ok(kept)) if kept.text.is_empty() => {
@@ -323,7 +338,7 @@ impl Session {
             self.drop_spool().await;
             None
         } else {
-            self.save(&recording, kept).await
+            self.save(&recording, kept, encoded.take()).await
         };
         let concluded = match error {
             Some(message) => self.engine.fail(self.id, message),
@@ -333,7 +348,7 @@ impl Session {
             // Cancelled in the last moment.
             match row {
                 Some(row) => self.mark_cancelled(row).await,
-                None      => self.keep_cancelled(&recording).await,
+                None      => self.keep_cancelled(&recording, encoded).await,
             }
             return;
         }
@@ -408,17 +423,16 @@ impl Session {
     /// Save the recording with a history row, then drop the spool file. With
     /// history off the row is hidden. If anything goes wrong the spool file
     /// stays, to be found at the next start.
-    async fn save(&self, recording: &Recording, kept: Kept) -> Option<i64> {
+    async fn save(&self, recording: &Arc<Recording>, kept: Kept, encoded: Option<JoinHandle<Encoded>>) -> Option<i64> {
         let store    = self.engine.parts.store.clone();
         let hidden   = !self.cfg.history.enabled;
         let app      = self.app();
         let duration = millis(recording.samples.len(), recording.rate);
         let name     = self.id.to_string();
-        let rate     = recording.rate;
-        let samples  = recording.samples.clone();
+        let encoded  = encoded.unwrap_or_else(|| encode(recording)).await;
         let saved = blocking(move || {
             // Without room for the audio, at least keep the text.
-            let audio = store.save_audio(&name, &samples, rate).map_err(|e| tracing::error!("{e:#}")).ok();
+            let audio = encoded.map_err(anyhow::Error::from).and_then(|e| store.write_audio(&name, &e)).map_err(|e| tracing::error!("{e:#}")).ok();
             let audio_saved = audio.is_some();
             let id = store.insert(&New {
                 timestamp:     now(),
@@ -453,11 +467,11 @@ impl Session {
         }
     }
 
-    async fn keep_cancelled(&self, recording: &Recording) {
+    async fn keep_cancelled(&self, recording: &Arc<Recording>, encoded: Option<JoinHandle<Encoded>>) {
         if recording.samples.len() as f32 / (recording.rate as f32) < MIN_KEPT_SECS {
             self.drop_spool().await;
         } else {
-            self.save(recording, Kept::without_text(Status::Cancelled, None)).await;
+            self.save(recording, Kept::without_text(Status::Cancelled, None), encoded).await;
         }
     }
 

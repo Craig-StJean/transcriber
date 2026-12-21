@@ -184,7 +184,7 @@ async fn a_voice_too_quiet_for_the_detector_is_transcribed_anyway() {
 #[tokio::test(flavor = "multi_thread")]
 async fn silence_and_key_slips_cost_nothing() {
     let w = World::new(config());
-    for audio in [hush(5.0), talk(0.1)] {
+    for audio in [hush(1.0), talk(0.1)] {
         w.forget();
         w.record(&audio).await;
         w.until_state("Idle").await;
@@ -193,6 +193,15 @@ async fn silence_and_key_slips_cost_nothing() {
     }
     w.settle().await;
     assert_eq!((w.spooled(), w.store.query("", 10, 0).unwrap().len()), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_muted_microphone_is_pointed_out() {
+    let w = World::new(config());
+    w.record(&hush(5.0)).await;
+    w.until_state("Error").await;
+    assert!(w.told().iter().any(|e| e.contains("only silence")), "{:?}", w.told());
+    assert!(w.requests().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

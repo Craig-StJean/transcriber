@@ -86,6 +86,30 @@ pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+/// A recording as it is stored. Making one takes a moment (0.4 s for five
+/// minutes of audio), so do it while waiting for something else.
+pub struct Encoded {
+    bytes: Vec<u8>,
+    ext:   &'static str,
+}
+
+impl Encoded {
+    pub fn new(samples: &[i16], rate: u32) -> Self {
+        let flac = codec::encode_flac(samples, rate)
+            .and_then(|bytes| {
+                // The original is deleted after this, so make sure.
+                let (back, _) = codec::decode(&bytes)?;
+                anyhow::ensure!(back.starts_with(samples), "the encoded audio differs");
+                Ok(bytes)
+            })
+            .map_err(|e| tracing::warn!("storing a recording as WAV instead of FLAC: {e}"));
+        match flac {
+            Ok(bytes) => Self { bytes, ext: "flac" },
+            Err(())   => Self { bytes: codec::encode_wav(samples, rate), ext: "wav" },
+        }
+    }
+}
+
 impl Store {
     /// Open the database in `dir`, upgrading it if needed.
     pub fn open(dir: &Path) -> Result<Self> {
@@ -123,22 +147,14 @@ impl Store {
 
     /// Store a recording under `name`, as FLAC if that reproduces it exactly.
     pub fn save_audio(&self, name: &str, samples: &[i16], rate: u32) -> Result<PathBuf> {
-        let flac = codec::encode_flac(samples, rate)
-            .and_then(|bytes| {
-                // The original is deleted after this, so make sure.
-                let (back, _) = codec::decode(&bytes)?;
-                anyhow::ensure!(back.starts_with(samples), "the encoded audio differs");
-                Ok(bytes)
-            })
-            .map_err(|e| tracing::warn!("storing a recording as WAV instead of FLAC: {e}"));
-        let (bytes, ext) = match flac {
-            Ok(bytes) => (bytes, "flac"),
-            Err(())   => (codec::encode_wav(samples, rate), "wav"),
-        };
+        self.write_audio(name, &Encoded::new(samples, rate))
+    }
+
+    pub fn write_audio(&self, name: &str, Encoded { bytes, ext }: &Encoded) -> Result<PathBuf> {
         let path = self.recordings().join(format!("{name}.{ext}"));
         let part = path.with_extension("part");
         let written = (|| {
-            std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&part)?.write_all(&bytes)?;
+            std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&part)?.write_all(bytes)?;
             std::fs::rename(&part, &path)
         })();
         if written.is_err() {
