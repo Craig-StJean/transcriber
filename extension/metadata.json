@@ -1,8 +1,8 @@
 {
   "name": "Transcriber",
-  "description": "Global-hotkey voice transcription overlay powered by transcriber-daemon",
+  "description": "Press a hotkey, speak, and the text lands in the window you were in. Needs the Transcriber daemon.",
   "uuid": "transcriber@local",
-  "version": 2,
+  "version": 3,
   "shell-version": ["47", "48", "49", "50"],
   "settings-schema": "org.gnome.shell.extensions.transcriber",
   "gettext-domain": "transcriber"

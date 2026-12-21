@@ -8,47 +8,83 @@ import { ExtensionPreferences } from 'resource:///org/gnome/Shell/Extensions/js/
 // the fallback for GNOME 47/48. Both expose `accelerator` and `disabled-text`.
 const ShortcutLabel = Adw.ShortcutLabel ?? Gtk.ShortcutLabel;
 
+const SETTINGS_APP_ID = 'org.transcriber.Settings.desktop';
+
+const SHORTCUTS = [
+    ['toggle-recording', 'Start or Stop Recording', 'Press once to start, again to stop'],
+    ['push-to-talk-key', 'Push to Talk',            'Hold down while you speak'],
+    ['cancel-recording', 'Cancel',                  'Drop the recording; only active during one'],
+    ['repaste-last',     'Paste Last Text Again',   'Paste the most recent text into the focused window'],
+    ['recover-last',     'Recover Last Recording',  'Transcribe a recording that was cancelled or failed'],
+];
+
 export default class TranscriberPreferences extends ExtensionPreferences {
 
     fillPreferencesWindow(window) {
         const settings = this.getSettings();
-        // Keep the settings object alive for the window's lifetime and drop
-        // our change handlers when it closes.
-        window._transcriberSettings = settings;
         const handlerIds = [];
         window.connect('close-request', () => {
-            handlerIds.forEach(id => settings.disconnect(id));
+            handlerIds.splice(0).forEach(id => settings.disconnect(id));
             return false;
         });
 
-        const page = new Adw.PreferencesPage({
-            title: 'General',
-            icon_name: 'audio-input-microphone-symbolic',
+        const page = new Adw.PreferencesPage();
+
+        const app = new Adw.PreferencesGroup();
+        const open = new Adw.ActionRow({
+            title: 'Transcriber Settings',
+            subtitle: 'Providers, polishing, pasting, vocabulary and history',
+            activatable: true,
         });
+        open.add_suffix(new Gtk.Image({ icon_name: 'go-next-symbolic' }));
+        open.connect('activated', () => this._openSettingsApp(window));
+        app.add(open);
+        page.add(app);
 
         const shortcuts = new Adw.PreferencesGroup({
             title: 'Keyboard Shortcuts',
             description: 'Click a shortcut to change it',
         });
-        const rows = [
-            ['toggle-recording', 'Toggle Recording', 'Start or stop a recording session'],
-            ['cancel-recording', 'Cancel Recording', 'Discard an in-progress recording (only active while recording)'],
-            ['repaste-last', 'Re-paste Last Transcription', 'Paste the most recent transcription again'],
-        ];
-        for (const [key, title, subtitle] of rows)
+        for (const [key, title, subtitle] of SHORTCUTS)
             shortcuts.add(this._makeShortcutRow(settings, handlerIds, key, title, subtitle));
         page.add(shortcuts);
 
-        const behaviour = new Adw.PreferencesGroup({ title: 'Behaviour' });
-        const ptt = new Adw.SwitchRow({
-            title: 'Push-to-Talk',
-            subtitle: 'Hold the toggle shortcut to record; release to stop. The shortcut must include a modifier such as Super.',
-        });
-        settings.bind('push-to-talk', ptt, 'active', Gio.SettingsBindFlags.DEFAULT);
-        behaviour.add(ptt);
-        page.add(behaviour);
+        const overlay = new Adw.PreferencesGroup({ title: 'Overlay' });
+        overlay.add(this._makeChoiceRow(settings, handlerIds, 'overlay-position', 'Position',
+            [['bottom', 'Bottom'], ['top', 'Top']]));
+        overlay.add(this._makeChoiceRow(settings, handlerIds, 'overlay-monitor', 'Screen',
+            [['primary', 'Primary'], ['focused', 'With the Focused Window']]));
+        page.add(overlay);
 
         window.add(page);
+    }
+
+    _openSettingsApp(window) {
+        try {
+            const app = Gio.AppInfo.get_all().find(a => a.get_id() === SETTINGS_APP_ID);
+            if (!app) {
+                window.add_toast(new Adw.Toast({ title: 'Transcriber Settings is not installed' }));
+                return;
+            }
+            app.launch([], window.get_display().get_app_launch_context());
+        } catch (e) {
+            window.add_toast(new Adw.Toast({ title: `Could not open Transcriber Settings: ${e.message}` }));
+        }
+    }
+
+    /** @param {Array<[string, string]>} choices - value and label */
+    _makeChoiceRow(settings, handlerIds, key, title, choices) {
+        const row = new Adw.ComboRow({ title, model: Gtk.StringList.new(choices.map(([, label]) => label)) });
+        const refresh = () => {
+            row.selected = choices.findIndex(([value]) => value === settings.get_string(key));
+        };
+        refresh();
+        handlerIds.push(settings.connect(`changed::${key}`, refresh));
+        row.connect('notify::selected', () => {
+            const value = choices[row.selected]?.[0];
+            if (value && value !== settings.get_string(key)) settings.set_string(key, value);
+        });
+        return row;
     }
 
     _makeShortcutRow(settings, handlerIds, key, title, subtitle) {
@@ -130,7 +166,14 @@ export default class TranscriberPreferences extends ExtensionPreferences {
                 return Gdk.EVENT_STOP;
             }
 
-            settings.set_strv(key, [Gtk.accelerator_name(lower, mask)]);
+            const accel = Gtk.accelerator_name(lower, mask);
+            const taken = SHORTCUTS.find(([other]) => other !== key && settings.get_strv(other).includes(accel));
+            if (taken) {
+                status.set_description(`Already used for “${taken[1]}”`);
+                return Gdk.EVENT_STOP;
+            }
+
+            settings.set_strv(key, [accel]);
             dialog.close();
             return Gdk.EVENT_STOP;
         });

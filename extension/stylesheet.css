@@ -1,4 +1,7 @@
-/* ── Transcriber overlay ───────────────────────────────────────────── */
+/* Covers the monitor; the padding is the overlay's distance from its edge */
+.transcriber-area {
+    padding: 100px 0;
+}
 
 .transcriber-overlay {
     background-color: rgba(18, 18, 18, 0.88);
@@ -9,11 +12,26 @@
     box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5);
 }
 
-.transcriber-label {
+.transcriber-label,
+.transcriber-clock {
     color: #ffffff;
     font-size: 15px;
     font-weight: bold;
     text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+}
+
+.transcriber-label {
+    max-width: 480px;
+    text-align: center;
+}
+
+.transcriber-clock {
+    /* So the pill doesn't jitter as the digits change */
+    font-feature-settings: "tnum";
+}
+
+.transcriber-meter {
+    spacing: 12px;
 }
 
 .transcriber-bars {
