@@ -23,7 +23,9 @@ pub struct Bus {
 impl Bus {
     /// `None` where there is no `dbus-daemon`, such as a build sandbox.
     pub fn start() -> Option<Self> {
-        let dir = tempfile::tempdir().unwrap();
+        // Short, because socket paths may not exceed 107 bytes and Hyprland
+        // adds 81 of its own.
+        let dir = tempfile::Builder::new().prefix("t").rand_bytes(6).tempdir_in("/tmp").unwrap();
         let services = dir.path().join("services");
         std::fs::create_dir(&services).unwrap();
         let address = format!("unix:path={}/bus", dir.path().display());

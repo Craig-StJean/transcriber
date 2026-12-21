@@ -1,4 +1,4 @@
-//! The real overlay in a real compositor: Sway without a screen, on a private
+//! The real overlay in a real compositor without a screen, Sway, on a private
 //! runtime directory and bus. Ignored by default because it needs programs a
 //! build doesn't have:
 //!
@@ -6,8 +6,7 @@
 //! nix shell nixpkgs#{sway,foot,wl-clipboard,grim,wtype} -c cargo test -p transcriber-overlay --test desktop -- --ignored
 //! ```
 //!
-//! Set `INSIDE=Hyprland` to run them in Hyprland instead, itself inside the
-//! invisible Sway, and `SCREENSHOTS` to a directory to keep pictures of each state.
+//! `overlay/tests/in-hyprland.sh` runs them in Hyprland instead. Set `SCREENSHOTS` to a directory to keep pictures of each state.
 
 #[path = "../../cli/tests/fake/mod.rs"]
 mod fake;
@@ -59,21 +58,22 @@ impl Desktop {
         let run = bus.dir.path().to_path_buf();
         std::fs::write(run.join("sway.conf"), "output * resolution 1280x800\ndefault_border none\nxwayland disable\n").unwrap();
         let mut d = Self { children: vec![], display: String::new(), swaysock: run.join("sway.sock"), hyprland: None, bus };
+        if inside_hyprland() {
+            d.start_hyprland();
+            return d;
+        }
         let sway = d
             .command("sway")
             .arg("--config")
             .arg(run.join("sway.conf"))
             .env("WLR_BACKENDS", "headless")
             .env("WLR_LIBINPUT_NO_DEVICES", "1")
-            .env("WLR_RENDERER", if inside_hyprland() { "gles2" } else { "pixman" })
+            .env("WLR_RENDERER", "pixman")
             .spawn()
             .expect("sway");
         d.children.push(("sway".into(), sway));
         eventually("sway to start", || d.swaysock.exists());
         d.wait_for_display();
-        if inside_hyprland() {
-            d.nest_hyprland();
-        }
         d
     }
 
@@ -90,16 +90,34 @@ impl Desktop {
         });
     }
 
-    fn nest_hyprland(&mut self) {
+    /// Hyprland can't run without a screen, so it gets a window in a KWin that
+    /// has none.
+    fn start_hyprland(&mut self) {
+        // Failing to open that window, it would take over the real screen.
+        assert!(!std::path::Path::new("/dev/input").exists(), "only run this through in-hyprland.sh");
         let run = self.bus.dir.path().to_path_buf();
-        std::fs::write(run.join("hypr.conf"), "monitor=,preferred,auto,1\nanimations:enabled=false\n\
-            misc:disable_hyprland_logo=true\necosystem:no_update_news=true\necosystem:no_donation_nag=true\n\
-            xwayland:enabled=false\n").unwrap();
+        let kwin = self
+            .command("kwin_wayland")
+            .args(["--virtual", "--width", "1280", "--height", "800", "--no-lockscreen", "--socket", "wayland-k"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("kwin_wayland");
+        self.children.push(("kwin".into(), kwin));
+        self.wait_for_display();
+        std::fs::write(
+            run.join("hypr.lua"),
+            r#"hl.monitor({ output = "", mode = "1280x800", position = "auto", scale = 1 })
+            hl.config({ animations = { enabled = false }, xwayland = { enabled = false },
+                misc = { disable_hyprland_logo = true } })"#,
+        ).unwrap();
         let log = std::fs::File::create(run.join("hypr.log")).unwrap();
         let child = self
             .command("Hyprland")
             .arg("--config")
-            .arg(run.join("hypr.conf"))
+            .arg(run.join("hypr.lua"))
+            .env("HYPRLAND_NO_SD_NOTIFY", "1")
+            .env("HYPRLAND_NO_SD_VARS", "1")
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
@@ -129,6 +147,7 @@ impl Desktop {
             .env("WAYLAND_DISPLAY", &self.display)
             .env("LC_ALL", "C.UTF-8")
             .env("GSK_RENDERER", "cairo")
+            .env("GTK_A11Y", "none")
             .env("GDK_BACKEND", "wayland")
             .env("RUST_LOG", "debug,zbus=info")
             .stdin(Stdio::null());
@@ -189,7 +208,9 @@ impl Desktop {
 
     fn focus(&self, name: &str) {
         match self.hyprland {
-            Some(_) => self.run("hyprctl", &["dispatch", "focuswindow", &format!("class:{name}")]),
+            Some(_) => {
+                self.run("hyprctl", &["dispatch", &format!("hl.dsp.focus({{ window = \"class:{name}\" }})")])
+            }
             None    => self.run("swaymsg", &[&format!("[app_id={name}] focus")]),
         };
         eventually("focus", || self.focused() == name);
@@ -280,7 +301,7 @@ async fn ready(d: &mut Desktop) -> transcriber_client::DaemonProxy<'static> {
         pause(10).await;
     }
     // From owning its name to following the daemon.
-    pause(700).await;
+    pause(2000).await;
     transcriber_client::proxy(&conn).await.unwrap()
 }
 

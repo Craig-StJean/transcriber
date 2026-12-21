@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
-use transcriber_client::DaemonProxy;
+use transcriber_client::{CallError, DaemonProxy};
 use transcriber_core::session::{SessionId, State};
 
 const TOGGLE:      &str = "toggle-recording";
@@ -59,23 +59,6 @@ pub struct Hotkeys {
     talk:     Option<Talk>,
 }
 
-/// What went wrong with a call, in words for the user.
-pub fn explain(e: &zbus::Error) -> String {
-    match e {
-        zbus::Error::MethodError(name, detail, _) => match name.as_str() {
-            "org.freedesktop.DBus.Error.ServiceUnknown"
-            | "org.freedesktop.DBus.Error.NameHasNoOwner"
-            | "org.freedesktop.DBus.Error.NoReply"
-            | "org.freedesktop.DBus.Error.TimedOut" => "The transcriber isn't running and could not be started.".into(),
-            n if n.starts_with("org.freedesktop.DBus.Error.Spawn") || n.starts_with("org.freedesktop.systemd1") => {
-                "The transcriber could not be started. Check its log.".into()
-            }
-            n => detail.clone().unwrap_or_else(|| n.to_string()),
-        },
-        other => other.to_string(),
-    }
-}
-
 impl Hotkeys {
     pub fn new(
         proxy: DaemonProxy<'static>, now: watch::Receiver<Now>, requests: mpsc::UnboundedSender<Request>,
@@ -87,7 +70,7 @@ impl Hotkeys {
         while let Some(key) = keys.recv().await {
             if let Err(e) = self.handle(&key).await {
                 tracing::warn!("hotkey {}: {e}", key.id);
-                self.say(explain(&e));
+                self.say(CallError::from(&e).to_string());
             }
         }
     }
@@ -320,7 +303,7 @@ mod tests {
         r.key(PASTE_LAST, false, 0).await;
         assert_eq!(r.requests.try_recv().unwrap(), Request::PasteAgain("Hello there.".into()));
         let e = r.hotkeys.proxy.recover_last().await.unwrap_err();
-        assert_eq!(explain(&e), "There is no recording to recover");
+        assert_eq!(CallError::from(&e).to_string(), "There is no recording to recover");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -328,6 +311,6 @@ mod tests {
         let Some(bus) = Bus::start() else { return };
         let r = rig(&bus).await;
         let e = r.hotkeys.proxy.toggle().await.unwrap_err();
-        assert!(explain(&e).contains("isn't running"), "{e}");
+        assert!(matches!(CallError::from(&e), CallError::Unreachable(_)), "{e}");
     }
 }

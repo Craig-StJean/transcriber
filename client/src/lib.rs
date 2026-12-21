@@ -117,3 +117,56 @@ pub async fn updates(proxy: &DaemonProxy<'static>) -> zbus::Result<impl Stream<I
         }
     })))
 }
+
+/// Why a call to the daemon failed, in words for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallError {
+    /// It isn't running and the bus couldn't start it, or it went away.
+    Unreachable(String),
+    /// It answered with an error.
+    Refused(String),
+}
+
+impl CallError {
+    fn of(name: &str, detail: Option<&str>) -> Self {
+        let error = name.strip_prefix("org.freedesktop.DBus.Error.").unwrap_or_default();
+        match error {
+            "ServiceUnknown" | "NameHasNoOwner" => Self::Unreachable("The transcriber daemon isn't installed or can't be started".into()),
+            "NoReply" | "TimedOut" | "Disconnected" => Self::Unreachable("The transcriber daemon stopped answering".into()),
+            e if e.starts_with("Spawn") => Self::Unreachable("The transcriber daemon failed to start".into()),
+            _ => Self::Refused(detail.filter(|d| !d.is_empty()).unwrap_or(name).to_string()),
+        }
+    }
+}
+
+impl From<&zbus::Error> for CallError {
+    fn from(e: &zbus::Error) -> Self {
+        match e {
+            zbus::Error::MethodError(name, detail, _) => Self::of(name.as_str(), detail.as_deref()),
+            zbus::Error::FDO(e) => Self::Refused(e.to_string()),
+            e => Self::Unreachable(format!("Could not reach the session bus: {e}")),
+        }
+    }
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(s) | Self::Refused(s) => f.write_str(s),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_daemon_is_told_apart_from_a_refusal() {
+        let of = |name: &str, detail| CallError::of(name, detail);
+        assert!(matches!(of("org.freedesktop.DBus.Error.ServiceUnknown", Some("x")), CallError::Unreachable(_)));
+        assert!(matches!(of("org.freedesktop.DBus.Error.Spawn.ChildExited", None), CallError::Unreachable(_)));
+        assert_eq!(of("org.freedesktop.DBus.Error.Failed", Some("Busy")), CallError::Refused("Busy".into()));
+        assert_eq!(of("com.example.Odd", None), CallError::Refused("com.example.Odd".into()));
+    }
+}
