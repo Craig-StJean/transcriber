@@ -100,7 +100,6 @@ pub fn text_area(name: &str, height: i32) -> (gtk4::Widget, gtk4::TextBuffer) {
         .right_margin(12)
         .build();
     view.update_property(&[gtk4::accessible::Property::Label(name)]);
-    view.add_css_class("card-text");
     let scroll = gtk4::ScrolledWindow::builder()
         .min_content_height(height)
         .max_content_height(height * 2)

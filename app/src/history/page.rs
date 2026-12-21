@@ -421,6 +421,7 @@ impl HistoryPage {
     // ── Deleting ─────────────────────────────────────────────────────────────
 
     fn delete(&self, id: i64) {
+        self.focus_neighbour(id);
         self.inner.pending.borrow_mut().insert(id);
         self.update_visibility();
         let undo = self.weak(move |p| {
@@ -435,6 +436,17 @@ impl HistoryPage {
             }
         });
         ui::undo_toast(&self.inner.ctx.toast, "Entry deleted", move || undo(&()), move || commit(&()));
+    }
+
+    /// Move the keyboard focus off a row about to be hidden. Left to GTK it
+    /// lands at the end of the list, and the view scrolls there.
+    fn focus_neighbour(&self, id: i64) {
+        let rows = self.inner.rows.borrow();
+        let Some(at) = rows.iter().position(|r| r.id() == id) else { return };
+        let (before, after) = (&rows[..at], &rows[at + 1..]);
+        if let Some(r) = after.iter().chain(before.iter().rev()).find(|r| r.widget().is_visible()) {
+            r.widget().child_focus(gtk4::DirectionType::TabForward);
+        }
     }
 
     fn commit_delete(&self, id: i64) {

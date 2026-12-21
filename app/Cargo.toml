@@ -17,7 +17,6 @@ libadwaita = { version = "0.9", features = ["v1_9"] }
 # v1_9 enables: ToggleGroup/WrapBox (1.7), ShortcutsDialog (1.8),
 #               ViewSwitcherSidebar and view stack sections (1.9)
 
-anyhow       = { workspace = true }
 dirs         = { workspace = true }
 futures-util = { workspace = true }
 serde        = { workspace = true }

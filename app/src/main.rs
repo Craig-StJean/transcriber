@@ -137,8 +137,10 @@ fn build_window(app: &adw::Application) {
     // ── A config that can't be read or written ──────────────────────────────
     saver.connect_health({
         let banner = banner.clone();
+        let status = status.clone();
         let pages = settings.each_ref().map(|(_, _, _, page)| page.clone());
         move |health| {
+            status.on_health();
             // Editing would seem to work and then be lost.
             let broken = matches!(health, Health::Broken(_));
             pages.iter().for_each(|p| p.set_sensitive(!broken));
@@ -327,7 +329,7 @@ fn health_dialog(parent: &adw::Banner, saver: &AutoSaver, toast: &adw::ToastOver
     let dialog = match saver.health() {
         Health::Good => return,
         Health::Unsaved(why) => {
-            let body = format!("{}.\n\nThe changes are kept while this window is open.", format::sentence(&why));
+            let body = format!("config.json couldn't be written: {why}\n\nThe changes are kept while this window is open.");
             let d = adw::AlertDialog::builder().heading("Settings aren't saved").body(body).build();
             d.add_responses(&[("close", "Close"), ("retry", "Try again")]);
             d.set_response_appearance("retry", adw::ResponseAppearance::Suggested);

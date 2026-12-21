@@ -11,7 +11,7 @@ use transcriber_core::session::State;
 
 use super::checks::{self, Finding, Fix, Level};
 use super::connections;
-use crate::saver::AutoSaver;
+use crate::saver::{AutoSaver, Health};
 use crate::{daemon, ext_settings, format, ui};
 
 const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -191,8 +191,18 @@ impl StatusPage {
     pub fn on_shown(&self) {
         self.check();
         // Real requests, so only when they could tell something new.
-        if self.0.tested.borrow().as_ref() != Some(&*self.0.saver.config()) {
+        let readable = !matches!(self.0.saver.health(), Health::Broken(_));
+        if readable && self.0.tested.borrow().as_ref() != Some(&*self.0.saver.config()) {
             self.test_connections();
+        }
+    }
+
+    /// The config file became unreadable, or readable again.
+    pub fn on_health(&self) {
+        if self.0.page.is_mapped() {
+            self.on_shown();
+        } else {
+            self.show_config(&self.0.saver.config().clone());
         }
     }
 
@@ -274,7 +284,15 @@ impl StatusPage {
         for row in rows.drain(..) {
             i.setup.remove(&row);
         }
-        let problems = c.problems();
+        let broken = match i.saver.health() {
+            Health::Broken(why) => Some(why),
+            _                   => None,
+        };
+        // What an unreadable file asks for is anyone's guess.
+        let problems = if broken.is_none() { c.problems() } else { vec![] };
+        if let Some(why) = &broken {
+            rows.push(finding_row("config.json has a mistake", why, Level::Bad));
+        }
         for p in &problems {
             let row = finding_row(p, "", Level::Bad);
             let button = gtk4::Button::builder()
@@ -285,7 +303,7 @@ impl StatusPage {
             row.add_suffix(&button);
             rows.push(row);
         }
-        if problems.is_empty() {
+        if rows.is_empty() {
             rows.push(finding_row("Providers", "Everything in use is set up", Level::Good));
         }
         rows.iter().for_each(|r| i.setup.add(r));
@@ -296,7 +314,7 @@ impl StatusPage {
     fn update_attention(&self) {
         let i = &self.0;
         let bad = |c: &CheckRow| c.row.is_visible() && c.icon.has_css_class("warning");
-        let config = !i.saver.config().problems().is_empty();
+        let config = matches!(i.saver.health(), Health::Broken(_)) || !i.saver.config().problems().is_empty();
         (i.attention)(config || bad(&i.service) || bad(&i.front_end) || bad(&i.model));
     }
 

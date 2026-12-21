@@ -31,8 +31,12 @@ pub fn outcomes(reply: Result<String, CallError>) -> Vec<Outcome> {
             vec![Outcome { name: "Nothing to test".into(), ok: true, detail: "No provider in use needs a connection".into() }]
         }
         Ok(mut list) => {
-            for o in list.iter_mut().filter(|o| o.detail.is_empty()) {
-                o.detail = if o.ok { "Connected" } else { "Failed" }.into();
+            for o in &mut list {
+                o.detail = match (o.detail.as_str(), o.ok) {
+                    ("", true)  => "Connected".into(),
+                    ("", false) => "Failed".into(),
+                    (why, _)    => format::sentence(why),
+                };
             }
             list
         }

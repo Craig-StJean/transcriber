@@ -42,7 +42,7 @@ fn entry(id: i64, timestamp: i64, text: &str) -> Value {
     let delivery = ["pasted", "pasted", "typed", "copied", "failed"][n % 5];
     json!({
         "id": id, "timestamp": timestamp, "text": text,
-        "text_original": (n % 3 == 0).then(|| text.to_lowercase().replace([',', '.', '?'], "")),
+        "text_original": n.is_multiple_of(3).then(|| text.to_lowercase().replace([',', '.', '?'], "")),
         "status": "ok", "error": null, "audio_path": audio(), "duration_ms": 1800 + 97 * text.len(),
         "app": APPS.get(n % APPS.len()), "provider": "Groq",
         "delivery": delivery,
@@ -182,12 +182,12 @@ impl Fake {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let cfg = config::load().map_err(failed)?;
         let polisher = cfg.polisher().filter(|_| cfg.polish.enabled);
-        let results: Vec<Value> = [cfg.transcriber(), cfg.fallback_transcriber(), polisher]
+        let results: Vec<Value> = [("Transcription", cfg.transcriber()), ("Fallback", cfg.fallback_transcriber()), ("Polishing", polisher)]
             .into_iter()
-            .flatten()
-            .map(|(id, p)| {
+            .filter_map(|(role, found)| found.map(|(id, p)| (role, id, p)))
+            .map(|(role, id, p)| {
                 let problem = p.problem();
-                json!({"name": p.label(id), "ok": problem.is_none(), "detail": problem.unwrap_or_default()})
+                json!({"name": format!("{role} ({})", p.label(id)), "ok": problem.is_none(), "detail": problem.unwrap_or_default()})
             })
             .collect();
         Ok(serde_json::to_string(&results).unwrap())

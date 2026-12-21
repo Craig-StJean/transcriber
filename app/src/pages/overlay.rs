@@ -20,11 +20,12 @@ pub fn build(saver: &AutoSaver, ext: &Option<gio::Settings>, toast: &adw::ToastO
 }
 
 fn overlay(saver: &AutoSaver) -> adw::PreferencesPage {
-    let keys = group("Keyboard", "Recording shortcuts are set in the desktop's own settings");
-    let mode = ui::combo_row(
-        "Take the keyboard",
-        "Lets Esc cancel, but takes the focus from your window. Applies when the overlay restarts.",
+    let keys = group(
+        "Keyboard",
+        "With the keyboard, the overlay can be cancelled with Esc, but it takes the focus from your window. \
+         Recording shortcuts are set in the desktop's own settings.",
     );
+    let mode = ui::combo_row("Take the keyboard", "Applies after a restart");
     saver.view(bind::choice(
         saver,
         &mode,

@@ -95,7 +95,7 @@ impl AutoSaver {
 
     /// Called now and whenever saving starts or stops working.
     pub fn connect_health(&self, f: impl Fn(&Health) + 'static) {
-        f(&self.inner.health.borrow());
+        f(&self.health());
         *self.inner.on_health.borrow_mut() = Some(Rc::new(f));
     }
 
@@ -251,6 +251,8 @@ impl AutoSaver {
         // The file probably holds API keys and is one typo from valid, so no
         // backup means no reset.
         std::fs::copy(&path, &backup).map_err(|e| format!("Couldn't back up config.json: {e}"))?;
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        let _ = std::fs::set_permissions(&backup, private);
         config::save(&Config::default()).map_err(|e| format!("Couldn't write config.json: {e:#}"))?;
         self.inner.pending.borrow_mut().clear();
         self.reload();

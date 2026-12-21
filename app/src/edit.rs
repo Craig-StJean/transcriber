@@ -9,21 +9,16 @@ use transcriber_core::vocabulary;
 // ── Providers ────────────────────────────────────────────────────────────────
 
 /// Providers in the order to show them: built-in ones, hosted first, then the
-/// user's own by name.
+/// user's own. Those go by id, not name: the order must hold still while a
+/// name is being typed.
 pub fn provider_ids(cfg: &Config) -> Vec<String> {
     const FIRST: [&str; 5] = ["groq", "gemini", "deepgram", "offline", "custom"];
-    let mut own: Vec<(&String, String)> = cfg
-        .providers
-        .iter()
-        .filter(|(id, _)| !FIRST.contains(&id.as_str()))
-        .map(|(id, p)| (id, p.label(id).to_lowercase()))
-        .collect();
-    own.sort_by(|a, b| a.1.cmp(&b.1));
+    let own = cfg.providers.keys().filter(|id| !FIRST.contains(&id.as_str())).cloned();
     FIRST
         .iter()
         .filter(|id| cfg.providers.contains_key(**id))
         .map(|id| id.to_string())
-        .chain(own.into_iter().map(|(id, _)| id.clone()))
+        .chain(own)
         .collect()
 }
 
