@@ -22,6 +22,16 @@ use transcriber_core::config;
 /// How often to look for recordings past their time while nothing happens.
 const PURGE_EVERY: Duration = Duration::from_secs(600);
 
+/// One thread for everything asynchronous; what takes long has its own.
+///
+/// This keeps D-Bus calls in order. zbus makes each a task, and only with a
+/// single thread do tasks begin in the order they were made. `StartRecording`
+/// and `StopRecording` can arrive back to back, when a key is tapped while the
+/// daemon is still starting, and swapping them would leave the microphone on.
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build()
+}
+
 fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         println!("transcriber-daemon {}", env!("CARGO_PKG_VERSION"));
@@ -29,7 +39,7 @@ fn main() -> Result<()> {
     }
     // While there is only one thread: this may set an environment variable.
     audio::capture::provide_cookie(&config::data_dir());
-    tokio::runtime::Runtime::new()?.block_on(run())
+    runtime()?.block_on(run())
 }
 
 async fn run() -> Result<()> {

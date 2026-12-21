@@ -207,3 +207,21 @@ fn version_1_sees_two_outcomes() {
     assert_eq!((&old["status"], &old["error"]), (&json!("failed"), &json!("cancelled")));
     assert_eq!(old.as_object().unwrap().len(), 7);
 }
+
+#[test]
+fn calls_take_effect_in_the_order_they_were_made() {
+    // The runtime is what keeps them in order, so use the real one.
+    let rounds = async {
+        let Client { world: _world, proxy, mut signals, _server } = connect(config()).await;
+        // Unread signals would hold up the connection.
+        tokio::spawn(async move { while signals.next().await.is_some() {} });
+        for round in 0..300 {
+            proxy.inner().call_noreply("StartRecording", &()).await.unwrap();
+            proxy.inner().call_noreply("StopRecording", &()).await.unwrap();
+            // Answered after the two before it have at least begun.
+            assert_ne!(proxy.current_state().await.unwrap(), "Recording", "round {round}");
+            proxy.cancel().await.unwrap();
+        }
+    };
+    crate::runtime().unwrap().block_on(async { tokio::time::timeout(Duration::from_secs(30), rounds).await.expect("no hang") });
+}
