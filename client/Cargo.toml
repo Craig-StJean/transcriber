@@ -1,0 +1,13 @@
+[package]
+name    = "transcriber-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+transcriber-core = { workspace = true }
+zbus             = { workspace = true }
+futures-util     = { workspace = true }
+tokio            = { workspace = true }
+anyhow           = { workspace = true }
+tracing          = { workspace = true }

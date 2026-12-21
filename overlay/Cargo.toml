@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Shared config + DBus constants
-common = { path = "../common", package = "transcriber-common" }
+transcriber-core = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true }

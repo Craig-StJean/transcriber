@@ -9,7 +9,7 @@ name = "transcriber-settings"
 path = "src/main.rs"
 
 [dependencies]
-common = { path = "../common", package = "transcriber-common" }
+transcriber-core = { workspace = true }
 
 gtk4       = { version = "0.11" }
 libadwaita = { version = "0.9", features = ["v1_9"] }

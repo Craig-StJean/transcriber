@@ -9,8 +9,8 @@ name = "transcriber-daemon"
 path = "src/main.rs"
 
 [dependencies]
-# Shared config + DBus constants
-common = { path = "../common", package = "transcriber-common" }
+# Shared config, events and session rules
+transcriber-core = { workspace = true }
 
 # Async runtime
 # `fs` for reading WAVs on retry without blocking the runtime

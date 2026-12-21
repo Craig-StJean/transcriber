@@ -2851,8 +2851,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "transcriber-common"
-version = "0.1.0"
+name = "transcriber-cli"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "tokio",
+ "transcriber-client",
+ "transcriber-core",
+]
+
+[[package]]
+name = "transcriber-client"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "tokio",
+ "tracing",
+ "transcriber-core",
+ "zbus",
+]
+
+[[package]]
+name = "transcriber-core"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2862,7 +2885,7 @@ dependencies = [
 
 [[package]]
 name = "transcriber-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -2876,13 +2899,13 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
- "transcriber-common",
+ "transcriber-core",
  "zbus",
 ]
 
 [[package]]
 name = "transcriber-overlay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -2894,20 +2917,20 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "transcriber-common",
+ "transcriber-core",
  "zbus",
 ]
 
 [[package]]
 name = "transcriber-settings"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "gtk4",
  "libadwaita",
  "rusqlite",
  "serde_json",
- "transcriber-common",
+ "transcriber-core",
 ]
 
 [[package]]
