@@ -217,6 +217,12 @@ mod tests {
     // SHA-256 of "hello".
     const HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
+    /// Only speaks to `serve`. Checking certificates would need some
+    /// installed, which a build sandbox doesn't have.
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().danger_accept_invalid_certs(true).build().unwrap()
+    }
+
     /// Serve one response and return the server's address.
     async fn serve(response: &'static str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -236,8 +242,7 @@ mod tests {
         let path = dir.path().join("models").join("ggml-test.bin");
         let base = serve(response).await;
         let model = model("test", size, sha256);
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let result = fetch(&client, &base, &model, &path, &path.with_extension("bin.part")).await;
+        let result = fetch(&client(), &base, &model, &path, &path.with_extension("bin.part")).await;
         let left = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -276,7 +281,7 @@ mod tests {
         let part = path.with_extension("bin.part");
         let other = File::create(&part).unwrap();
         other.lock().unwrap();
-        let e = fetch(&reqwest::Client::new(), "http://127.0.0.1:1", &model("test", 5, HELLO), &path, &part).await;
+        let e = fetch(&client(), "http://127.0.0.1:1", &model("test", 5, HELLO), &path, &part).await;
         assert!(e.unwrap_err().to_string().contains("already being downloaded"));
         assert!(part.exists());
     }

@@ -59,6 +59,7 @@ impl Desktop {
         std::fs::write(run.join("sway.conf"), "output * resolution 1280x800\ndefault_border none\nxwayland disable\n").unwrap();
         let mut d = Self { children: vec![], display: String::new(), swaysock: run.join("sway.sock"), hyprland: None, bus };
         if inside_hyprland() {
+            d.start_kwin();
             d.start_hyprland();
             return d;
         }
@@ -90,12 +91,15 @@ impl Desktop {
         });
     }
 
-    /// Hyprland can't run without a screen, so it gets a window in a KWin that
-    /// has none.
-    fn start_hyprland(&mut self) {
-        // Failing to open that window, it would take over the real screen.
+    fn kde() -> Self {
+        let bus = Bus::start().expect("dbus-daemon");
+        let mut d = Self { children: vec![], display: String::new(), swaysock: PathBuf::new(), hyprland: None, bus };
+        d.start_kwin();
+        d
+    }
+
+    fn start_kwin(&mut self) {
         assert!(!std::path::Path::new("/dev/input").exists(), "only run this through in-hyprland.sh");
-        let run = self.bus.dir.path().to_path_buf();
         let kwin = self
             .command("kwin_wayland")
             .args(["--virtual", "--width", "1280", "--height", "800", "--no-lockscreen", "--socket", "wayland-k"])
@@ -105,6 +109,13 @@ impl Desktop {
             .expect("kwin_wayland");
         self.children.push(("kwin".into(), kwin));
         self.wait_for_display();
+    }
+
+    /// Hyprland can't run without a screen, so it gets a window in a KWin that
+    /// has none. Failing to open one, it would take over the real screen.
+    fn start_hyprland(&mut self) {
+        assert!(!std::path::Path::new("/dev/input").exists(), "only run this through in-hyprland.sh");
+        let run = self.bus.dir.path().to_path_buf();
         std::fs::write(
             run.join("hypr.lua"),
             r#"hl.monitor({ output = "", mode = "1280x800", position = "auto", scale = 1 })
@@ -164,8 +175,13 @@ impl Desktop {
     }
 
     fn overlay(&mut self) {
-        let child = self.command(env!("CARGO_BIN_EXE_transcriber-overlay")).spawn().unwrap();
+        let log = std::fs::File::create(self.overlay_log()).unwrap();
+        let child = self.command(env!("CARGO_BIN_EXE_transcriber-overlay")).stdout(log).spawn().unwrap();
         self.children.push(("overlay".into(), child));
+    }
+
+    fn overlay_log(&self) -> PathBuf {
+        self.bus.dir.path().join("overlay.log")
     }
 
     /// Open a terminal that saves whatever is pasted or typed into it.
@@ -291,18 +307,11 @@ async fn record(fake: &Fake, proxy: &transcriber_client::DaemonProxy<'static>, t
 }
 
 async fn ready(d: &mut Desktop) -> transcriber_client::DaemonProxy<'static> {
-    let conn = d.bus.connect().await;
     d.overlay();
-    let dbus = zbus::fdo::DBusProxy::new(&conn).await.unwrap();
-    for _ in 0..500 {
-        if dbus.name_has_owner("org.transcriber.Overlay".try_into().unwrap()).await.unwrap() {
-            break;
-        }
-        pause(10).await;
-    }
-    // From owning its name to following the daemon.
-    pause(2000).await;
-    transcriber_client::proxy(&conn).await.unwrap()
+    eventually("the overlay to follow the daemon", || {
+        std::fs::read_to_string(d.overlay_log()).unwrap().contains("following the daemon")
+    });
+    transcriber_client::proxy(&d.bus.connect().await).await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -510,4 +519,162 @@ async fn many_pastes(mut d: Desktop) {
         eventually("the text", || d.got("one").len() == i);
     }
     assert_eq!(d.got("two"), "");
+}
+
+/// Just enough of the desktop portal to register hotkeys and press them.
+struct Portal {
+    session: std::sync::Arc<std::sync::Mutex<String>>,
+    bound:   std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+type Options<'a> = std::collections::HashMap<&'a str, zbus::zvariant::Value<'a>>;
+
+impl Portal {
+    const PATH: &'static str = "/org/freedesktop/portal/desktop";
+
+    /// Answer a request the way portals do: with a signal from an object named
+    /// after the caller and its token.
+    async fn respond(
+        conn: &zbus::Connection, sender: &str, token: &str, results: Options<'static>,
+    ) -> zbus::zvariant::OwnedObjectPath {
+        let sender = sender.trim_start_matches(':').replace('.', "_");
+        let path = format!("{}/request/{sender}/{token}", Self::PATH);
+        let (conn, to) = (conn.clone(), path.clone());
+        tokio::spawn(async move {
+            pause(50).await;
+            conn.emit_signal(None::<&str>, to, "org.freedesktop.portal.Request", "Response", &(0u32, results))
+                .await
+                .unwrap();
+        });
+        path.try_into().unwrap()
+    }
+
+    /// Named after the caller and a token too.
+    fn session(sender: &str, token: &str) -> String {
+        format!("{}/session/{}/{token}", Self::PATH, sender.trim_start_matches(':').replace('.', "_"))
+    }
+
+    async fn key(conn: &zbus::Connection, signal: &str, id: &str) {
+        let portal = conn.object_server().interface::<_, Portal>(Self::PATH).await.unwrap();
+        let session = portal.get().await.session.lock().unwrap().clone();
+        let body = (zbus::zvariant::ObjectPath::try_from(session).unwrap(), id, 0u64, Options::new());
+        conn.emit_signal(None::<&str>, Self::PATH, "org.freedesktop.portal.GlobalShortcuts", signal, &body)
+            .await
+            .unwrap();
+    }
+}
+
+fn token(options: &Options<'_>, name: &str) -> String {
+    options[name].downcast_ref::<String>().unwrap()
+}
+
+#[zbus::interface(name = "org.freedesktop.portal.GlobalShortcuts")]
+impl Portal {
+    async fn create_session(
+        &self, options: Options<'_>, #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::zvariant::OwnedObjectPath {
+        let session = Self::session(header.sender().unwrap(), &token(&options, "session_handle_token"));
+        *self.session.lock().unwrap() = session.clone();
+        let results = Options::from([("session_handle", session.into())]);
+        Self::respond(conn, header.sender().unwrap(), &token(&options, "handle_token"), results).await
+    }
+
+    async fn bind_shortcuts(
+        &self, _session: zbus::zvariant::ObjectPath<'_>, shortcuts: Vec<(String, Options<'_>)>, _parent: &str,
+        options: Options<'_>, #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::zvariant::OwnedObjectPath {
+        let ids: Vec<String> = shortcuts.into_iter().map(|(id, _)| id).collect();
+        let bound: Vec<(String, Options<'static>)> = ids
+            .iter()
+            .map(|id| {
+                let trigger = if id == "recover-last" { "Super+R" } else { "" };
+                (id.clone(), Options::from([("description", "x".into()), ("trigger_description", trigger.into())]))
+            })
+            .collect();
+        *self.bound.lock().unwrap() = ids;
+        let results = Options::from([("shortcuts", bound.into())]);
+        Self::respond(conn, header.sender().unwrap(), &token(&options, "handle_token"), results).await
+    }
+
+    #[zbus(property, name = "version")]
+    fn version(&self) -> u32 {
+        1
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs sway, foot, wl-clipboard, grim and wtype"]
+async fn hotkeys_through_the_portal() {
+    let mut d = Desktop::start();
+    let mut how = plan(DeliveryMode::Paste);
+    how.shift_paste_apps = vec!["one".into()];
+    let fake = Fake::start(&d.bus, TEXT, how).await;
+    let portal = d.bus.connect().await;
+    let bound = std::sync::Arc::default();
+    portal.object_server().at(Portal::PATH, Portal { session: Default::default(), bound: std::sync::Arc::clone(&bound) }).await.unwrap();
+    portal.request_name("org.freedesktop.portal.Desktop").await.unwrap();
+    let config = d.bus.dir.path().join("config/transcriber");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.json"), r#"{"delivery":{"shift_paste_apps":["one"]}}"#).unwrap();
+    ready(&mut d).await;
+    eventually("the hotkeys", || bound.lock().unwrap().len() == 5);
+    pause(300).await;
+    d.window("one");
+
+    Portal::key(&portal, "Activated", "push-to-talk").await;
+    fake.wait_for("SetSessionApp 101").await;
+    pause(400).await;
+    Portal::key(&portal, "Deactivated", "push-to-talk").await;
+    assert_eq!(fake.wait_for("ReportDelivery").await, "ReportDelivery 101 pasted");
+
+    pause(1000).await;
+    Portal::key(&portal, "Activated", "paste-last").await;
+    Portal::key(&portal, "Deactivated", "paste-last").await;
+    eventually("the text again", || d.got("one") == format!("{TEXT}{TEXT}"));
+
+    pause(1000).await;
+    Portal::key(&portal, "Activated", "toggle-recording").await;
+    fake.wait_for("SetSessionApp 102").await;
+    Portal::key(&portal, "Activated", "cancel-recording").await;
+    fake.wait_for("Cancel").await;
+    pause(300).await;
+    d.screenshot("cancelled-with-key");
+}
+
+/// KDE says nothing about windows, so text goes to the one with focus.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs kwin; run by in-hyprland.sh"]
+async fn kde() {
+    if !inside_hyprland() {
+        return;
+    }
+    let mut d = Desktop::kde();
+    let config = d.bus.dir.path().join("config/foot");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("foot.ini"), "[key-bindings]\nclipboard-paste=Control+v\n").unwrap();
+    let fake = Fake::start(&d.bus, TEXT, plan(DeliveryMode::Paste)).await;
+    let proxy = ready(&mut d).await;
+    let out = d.bus.dir.path().join("one");
+    let foot = d
+        .command("foot")
+        .args(["sh", "-c", &format!("stty raw -echo; : > {0}; exec cat >> {0}", out.display())])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    d.children.push(("one".into(), foot));
+    eventually("the window", || out.exists());
+    pause(1500).await;
+    d.copy("text/plain", "before");
+    for session in [101, 102] {
+        proxy.start_recording().await.unwrap();
+        pause(300).await;
+        proxy.stop_recording().await.unwrap();
+        let report = fake.wait_for(&format!("ReportDelivery {session}")).await;
+        assert_eq!(report, format!("ReportDelivery {session} pasted"));
+        pause(1200).await;
+        assert_eq!(d.clipboard().1, "before");
+    }
+    assert_eq!(d.got("one"), format!("{TEXT}{TEXT}"));
 }

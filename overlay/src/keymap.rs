@@ -14,6 +14,10 @@ pub const CONTROL: u32 = 1 << 2;
 /// Linux key code of V.
 pub const KEY_V: u32 = 47;
 
+/// Left Ctrl and left Shift, for where modifiers are keys like any other.
+pub const KEY_CTRL:  u32 = 29;
+pub const KEY_SHIFT: u32 = 42;
+
 const KEY_ENTER: u32 = 28;
 const KEY_TAB:   u32 = 15;
 const KEY_SPACE: u32 = 57;

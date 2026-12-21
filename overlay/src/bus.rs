@@ -75,6 +75,7 @@ impl Bus {
         let conn = zbus::Connection::session().await?;
         let proxy = proxy(&conn).await?;
         let mut updates = updates(&proxy).await?;
+        tracing::info!("following the daemon");
 
         let (now, now_rx) = watch::channel((None, State::Idle));
         let (key_tx, key_rx) = mpsc::unbounded_channel();

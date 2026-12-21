@@ -1,9 +1,9 @@
-//! Pressing keys through the virtual-keyboard protocol.
+//! Pressing keys through the virtual-keyboard protocol, or KDE's own.
 //!
 //! A pressed modifier must always be released. Compositors don't do it when
 //! the keyboard goes away, and Hyprland then keeps it held for the whole
-//! session: every click and key arrives modified. `Board` therefore releases
-//! everything when dropped, whatever went wrong.
+//! session: every click and key arrives modified. `Board` and `KdeKeys` therefore
+//! release everything when dropped, whatever went wrong.
 
 use anyhow::{Context, Result};
 use std::io::Write;
@@ -16,7 +16,9 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
-use crate::keymap::{self, CONTROL, KEY_V, SHIFT};
+use wayland_protocols_plasma::fake_input::client::org_kde_kwin_fake_input::OrgKdeKwinFakeInput;
+
+use crate::keymap::{self, CONTROL, KEY_CTRL, KEY_SHIFT, KEY_V, SHIFT};
 
 pub trait Keys {
     /// Press Ctrl+V, or Ctrl+Shift+V.
@@ -41,6 +43,9 @@ const CHECK_EVERY: usize = 12;
 
 impl Keys for VirtualKeyboard {
     fn paste(&self, shift: bool) -> Result<()> {
+        if let Some(mut kde) = KdeKeys::new()? {
+            return kde.paste(shift);
+        }
         let mut board = Board::new()?;
         board.keymap(&keymap::us())?;
         board.modifiers(if shift { CONTROL | SHIFT } else { CONTROL });
@@ -94,6 +99,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for Globals {
 }
 delegate_noop!(Globals: ZwpVirtualKeyboardManagerV1);
 delegate_noop!(Globals: ZwpVirtualKeyboardV1);
+delegate_noop!(Globals: ignore OrgKdeKwinFakeInput);
 
 struct Board {
     queue:   EventQueue<Globals>,
@@ -181,5 +187,58 @@ impl Drop for Board {
         }
         self.board.destroy();
         let _ = self.queue.flush();
+    }
+}
+
+/// KDE's own way of pressing keys: it has no virtual keyboards. It presses
+/// keys of the user's layout, so it can paste but not type any text.
+struct KdeKeys {
+    queue: EventQueue<Globals>,
+    input: OrgKdeKwinFakeInput,
+    down:  Vec<u32>,
+}
+
+impl KdeKeys {
+    /// `None` on other desktops.
+    fn new() -> Result<Option<Self>> {
+        let conn = Connection::connect_to_env().context("could not connect to the compositor")?;
+        let (globals, queue) = registry_queue_init::<Globals>(&conn)?;
+        // Version 4 is the first with keys.
+        let Ok(input) = globals.bind::<OrgKdeKwinFakeInput, _, _>(&queue.handle(), 4..=5, ()) else {
+            return Ok(None);
+        };
+        input.authenticate("Transcriber".into(), "Paste the transcribed text".into());
+        Ok(Some(Self { queue, input, down: Vec::new() }))
+    }
+
+    fn paste(&mut self, shift: bool) -> Result<()> {
+        let keys = [Some(KEY_CTRL), shift.then_some(KEY_SHIFT), Some(KEY_V)];
+        for key in keys.into_iter().flatten() {
+            self.down.push(key);
+            self.input.keyboard_key(key, 1);
+        }
+        self.sync()?;
+        std::thread::sleep(PACE);
+        self.release()
+    }
+
+    fn release(&mut self) -> Result<()> {
+        while let Some(key) = self.down.pop() {
+            self.input.keyboard_key(key, 0);
+        }
+        self.sync()
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        self.queue.roundtrip(&mut Globals::default())?;
+        Ok(())
+    }
+}
+
+impl Drop for KdeKeys {
+    fn drop(&mut self) {
+        if let Err(e) = self.release() {
+            tracing::warn!("could not release the keys: {e:#}");
+        }
     }
 }
