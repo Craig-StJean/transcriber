@@ -1,6 +1,10 @@
 # Rust
 /target/
 
+# nix build
+/result
+/result-*
+
 # Node / npm (if any tooling)
 node_modules/
 npm-debug.log*

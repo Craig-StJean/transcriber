@@ -288,7 +288,7 @@ in {
     # ── Optional declarative config.json ───────────────────────────────────
     # Merged onto the live file rather than linked from the store, so the
     # settings GUI can keep saving to it. See the `config` option.
-    home.activation.transcriberConfig = lib.mkIf (cfg.config != null)
+    home.activation.transcriberMergeConfig = lib.mkIf (cfg.config != null)
       (lib.hm.dag.entryAfter [ "writeBoundary" ] ''
         run ${lib.getExe mergeConfig} ${lib.escapeShellArg configDir} ${declaredFile}
         # A running daemon picks the change up; a stopped one isn't started.

@@ -138,14 +138,16 @@
           cargoTestFlags = [ "-p" "transcriber-core" ];
         };
 
-        # A check that runs `script` in a copy of the shell scripts and what
-        # they install.
+        # A check that runs `script` in a copy of everything that isn't
+        # compiled.
         check = name: tools: script: pkgs.runCommand "transcriber-${name}" {
           nativeBuildInputs = tools;
           files = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
               ./install.sh ./install-remote.sh ./update.sh ./scripts ./nix ./deploy ./extension ./Cargo.toml
+              # The extension's tests compare it with these.
+              ./core ./client
             ];
           };
         } ''
@@ -174,6 +176,12 @@
 
           shellcheck = check "shellcheck" [ pkgs.shellcheck ] ''
             shellcheck install.sh install-remote.sh update.sh scripts/*.sh scripts/tests/*.sh nix/*.sh nix/tests/*.sh
+          '';
+        } // lib.optionalAttrs (builtins.pathExists ./extension/tests/run.js) {
+          # On a bus that can't start services, so never near a real daemon.
+          extension = check "extension" [ pkgs.gjs pkgs.dbus ] ''
+            export HOME=$TMPDIR
+            dbus-run-session --config-file=extension/tests/bus.conf -- gjs -m extension/tests/run.js
           '';
         };
 

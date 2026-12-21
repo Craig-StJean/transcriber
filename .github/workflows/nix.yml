@@ -1,12 +1,11 @@
-name: Nix build & cache
+name: Nix checks & cache
 
-# Builds the flake, and — when a Cachix cache is configured — pushes every
-# resulting store path to it, so consumers (system-config, the colleague's
-# config) install a download instead of compiling the Rust + GTK4 stack.
+# Runs the flake's checks (package build with its tests, installer and config
+# merge tests, shellcheck, extension tests) and, when a Cachix cache is
+# configured, pushes what was built, so that users of the flake download the
+# package instead of compiling it.
 #
-# The cache is OPTIONAL. Without it this workflow still builds the package and
-# runs the tests; it just doesn't publish the results. That is deliberate: a
-# missing token should not be able to mask a genuine build or test failure.
+# The cache is optional: a missing token must not hide a real failure.
 #
 # One-time setup to enable publishing, both outside this file:
 #   1. Create a cache named `craig-transcriber` at https://app.cachix.org
@@ -67,11 +66,10 @@ jobs:
         run: |
           echo "::notice title=Cachix disabled::No CACHIX_AUTH_TOKEN secret is set, so build outputs will not be published to the '${CACHE_NAME}' cache. The build and tests below still run. See the header of .github/workflows/nix.yml for the one-time setup."
 
-      # Builds the package and, because doCheck is on, runs the workspace's
-      # unit tests as part of it. When the cachix step ran, it pushes whatever
-      # lands in the store as the job finishes.
-      - name: Build package
-        run: nix build .#default --print-build-logs
+      # When the cachix step ran, it pushes whatever lands in the store as the
+      # job finishes. The package is one of the checks.
+      - name: Run the flake's checks
+        run: nix flake check --print-build-logs
 
       # The dev shell is what `nix develop` drops you into locally; caching its
       # closure too means a fresh checkout doesn't rebuild the Rust toolchain.

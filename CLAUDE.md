@@ -1,123 +1,58 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Transcriber is voice-to-text for Linux desktops: a global hotkey records, a daemon transcribes, and the text lands in the window you were in.
 
-## Project Overview
+Read [docs/architecture.md](docs/architecture.md) first. It covers the crates, what happens during a session, the D-Bus interface and the files. The user-facing side is in [README.md](README.md). Keep both true when behaviour changes, and add user-visible changes to [CHANGELOG.md](CHANGELOG.md).
 
-Transcriber is a native Linux voice-to-text tool for GNOME/Wayland. Press a global hotkey (default: Super+apostrophe) to record audio, which is sent to a Whisper-compatible API, and the transcribed text is copied to the clipboard or injected directly into the focused window.
-
-## Architecture
-
-Four Rust workspace crates + one GNOME Shell extension, communicating over DBus (`org.transcriber.Daemon`):
-
-| Crate | Binary | Role |
-|-------|--------|------|
-| `common` | (library) | Shared `AppConfig`, DBus constants, config load/save |
-| `daemon` | `transcriber-daemon` | Headless systemd service: audio capture (cpal), API calls (reqwest), history (rusqlite), streaming (tokio-tungstenite). No clipboard — clients (extension/overlay) deliver the text |
-| `app` | `transcriber-settings` | GTK4/Libadwaita settings GUI and history viewer |
-| `overlay` | `transcriber-overlay` | Wlroots overlay for KDE/Sway/Hyprland (gtk4-layer-shell, ashpd GlobalShortcuts, enigo text injection) |
-| `extension/` | (JS) | GNOME Shell extension: hotkey binding, VU meter overlay, DBus client |
-
-The daemon is the core — it owns all state, runs as a systemd user service, and is DBus-activated. UI components are thin clients that call daemon methods and listen for signals.
-
-### DBus Interface (`org.transcriber.Daemon`)
-
-- **Signals:** `StateChanged(state)`, `ErrorOccurred(message)` (sent just before `StateChanged("Error")`), `SessionDiscarded(reason)` (`"cancelled"` | `"no-speech"`, sent just before `StateChanged("Idle")` when a session ends without text), `TranscriptionReady(text)`, `TranscriptionChunk(text)` (cumulative stream text so far), `AudioLevel(level)`
-- **Methods:** `StartRecording`, `StopRecording`, `Cancel`, `GetHistory(limit)`, `DeleteHistoryEntry(id)`, `ClearHistory`, `RetryTranscription(id, wav_path)`, `RepolishEntry(id) → text`, `TestConnections() → JSON`, `ReloadConfig`
-  - `TestConnections` returns `[{"name","ok","detail"}]` for each provider in use (logic in `daemon/src/connections.rs`); the settings Status page shows it.
-  - `RepolishEntry` re-runs post-processing on a history entry from its original text; works whenever post-processing is configured, even if it's switched off.
-  - `RetryTranscription` ignores `wav_path` (kept for compatibility) and looks the WAV up by id; it runs post-processing like a normal recording.
-  - `DeleteHistoryEntry` / `ClearHistory` also delete the WAVs. The settings app goes through these rather than writing SQLite itself.
-- **Property:** `CurrentState` — Idle | Recording | Transcribing | PostProcessing | Streaming | Done | Error (emits `PropertiesChanged`)
-
-### Daemon State Machine
-
-`Idle → Recording → Transcribing → [PostProcessing →] Done` (batch path)
-`Idle → Recording → Streaming → Done` (streaming path, requires direct_injection)
-
-- Every `StartRecording`/`Cancel` bumps a session *generation*; background tasks only emit signals, write history or change state while their generation is current. That is what makes Cancel silent and stops a stale pipeline clobbering a newer recording. Keep new async work gated on it.
-- `StopRecording`, VAD (voice activity detection) auto-stop after ~1.5 s silence, and the `max_recording_secs` cap all go through one `stop()` that compare-and-sets out of Recording, so only one of them wins.
-- Empty recordings (< 0.3 s, or no speech seen with VAD on) go straight to Idle with no API call and no history row.
-- Leading/trailing silence is trimmed before sending (`audio::trim_silence`), so an all-silent recording counts as empty even with VAD off.
-- Whisper invents text for windows with no speech (`www.feyyaz.tv`, "Thank you."). With Groq the request uses `verbose_json` and `api::drop_hallucinated_segments` drops segments that run past the audio's end or span a whole 30 s window with only a few words; Groq's `no_speech_prob` is always 0, so don't rely on it.
-
-### Data Paths
-
-- Config: `~/.config/transcriber/config.json` (JSON, see `common/src/config.rs` for all fields)
-- History DB: `~/.local/share/transcriber/history.db` (SQLite)
-- WAV recordings: `~/.local/share/transcriber/recordings/`
-- These follow `$XDG_CONFIG_HOME` / `$XDG_DATA_HOME`. The sandboxed daemon unit uses `%E` for config, but systemd has no data-dir specifier, so a custom `XDG_DATA_HOME` needs a drop-in adding it to `ReadWritePaths` (the home-manager module handles this itself via `xdg.dataHome`).
-- Extension GSettings schema: `extension/schemas/`
-
-## Build & Install
+## Commands
 
 ```bash
-# Build everything (release)
-cargo build --release
+nix develop                      # build shell; on NixOS plain cargo can't find ALSA
+cargo test -p transcriber-core   # one crate (packages: core, client, cli, daemon, overlay as transcriber-*; app is transcriber-settings)
+cargo clippy --workspace --all-targets -- -D warnings
+nix flake check                  # package, module, merge and installer tests, shellcheck, extension tests
+bash install.sh                  # build from source and install for this user
 
-# Build just the daemon + settings app (what install.sh builds)
-cargo build --release -p transcriber-daemon -p transcriber-settings
-
-# Build the wlroots overlay
-cargo build --release -p transcriber-overlay
-
-# Full install (builds, installs binaries/services/extension, enables daemon)
-bash install.sh
-
-# Auto-update from git + reinstall
-bash update.sh
-```
-
-### System Dependencies (Fedora)
-
-```
-alsa-lib-devel gtk4-devel libadwaita-devel
-gtk4-layer-shell-devel libxkbcommon-devel   # only for overlay crate
-```
-
-Rust 1.92+ (pinned in `rust-toolchain.toml`), GNOME Shell 47–50, libadwaita 1.9+, PipeWire or ALSA.
-
-On NixOS, plain `cargo` can't find ALSA; run it via `nix develop --command cargo …`.
-
-The code hand-aligns `=` and match arms into columns — don't run `cargo fmt` over it. CI runs clippy with `-D warnings` and the workspace tests.
-
-## Service Management
-
-```bash
-# Daemon logs
 journalctl --user -u transcriber-daemon.service -f
-
-# Restart daemon after code changes
-systemctl --user restart transcriber-daemon.service
-
-# Enable/disable GNOME extension
-gnome-extensions enable transcriber@local
-gnome-extensions disable transcriber@local
-
-# Extension logs (GNOME Shell)
-journalctl /usr/bin/gnome-shell -f
 ```
 
-## Providers
+Without Nix, see the README for the system packages. Rust is pinned in `rust-toolchain.toml`; the settings app needs libadwaita 1.9.
 
-- **Batch:** Groq (default) or a custom OpenAI-compatible endpoint
-- **Streaming:** Deepgram (WebSocket, requires `direct_injection` enabled)
-- **Post-processing:** Groq, Gemini, or custom (OpenAI-compatible chat completions)
+The code hand-aligns `=` and match arms in columns, so never run `cargo fmt`. CI runs clippy with `-D warnings`, all tests, eslint on the extension and the flake checks.
 
-Cohere and AssemblyAI were tried and removed; `config::load()` maps a stale `provider: "cohere"` back to Groq, and serde ignores their old keys. The `active_*()` methods on `AppConfig` resolve URL/key/model for the selected provider.
+To try the daemon without touching the installed one, run it under `dbus-run-session` with `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_RUNTIME_DIR` pointing at a scratch directory.
 
-### Vocabulary hints
+## Rules
 
-`AppConfig.vocabulary` is a list of domain terms sent as Whisper's `prompt` parameter to bias spelling. `active_prompt()` renders it, and owns these rules worth knowing before touching it:
+- Front ends are thin: they never work out what a hotkey should do, how to deliver, or what went wrong. That comes from the daemon.
+- Background work acts only while its session id is current (`core::session::Machine`). That is what keeps a cancelled session silent and an old one from disturbing a new recording.
+- A recording or a finished transcript is never lost, whatever fails after it.
+- Never log transcript text or API keys at info level or above.
+- `config.json` is never replaced when it can't be parsed, and always written atomically with mode 0600. Every field has a default. Edits go through `config::update`, so that changes made elsewhere survive.
+- Version 1 of `config.json` and of the D-Bus signals stays supported: people's scripts and Nix configurations use them.
+- Delivery rules exist twice, in `core/src/delivery.rs` and `extension/delivery.js`. Change both.
 
-- **Truncation is ours, not the API's.** Whisper silently drops everything past 224 tokens, so `active_prompt()` cuts at a term boundary first. `estimate_prompt_tokens()` intentionally over-counts (3 chars/token) because this field holds proper nouns, which BPE splits far worse than prose.
-- **The prompt is a bare comma-separated list**, not a sentence. Whisper conditions on it as preceding transcript text, so instructions written into it are not followed — they leak into the output as transcribed words.
-- **Silence echoes the prompt.** On audio with no speech Whisper returns the vocabulary list as the transcript. `is_prompt_echo()` catches that and the daemon treats it as an empty (no-speech) result.
+## Whisper
 
-On NixOS, the home-manager module (`nix/hm-module.nix`) merges `programs.transcriber.config` *onto* the existing `config.json` with jq at activation, rather than linking a read-only file, so GUI-edited vocabulary survives a switch. Declaring a field there that the GUI also owns will clobber the GUI's value on every switch.
+Learned the hard way:
 
-`config::save()` writes atomically (temp file + rename) with mode 0600; `config::update(f)` applies an edit to a fresh read, which is how the settings app avoids reverting changes made elsewhere.
+- **It invents text for silence** ("Thank you.", `www.feyyaz.tv`). Silence is trimmed before sending, and a recording without speech is never sent. With Groq, `verbose_json` gives segment times, and segments that run past the end of the audio, or fill a whole 30 s window with a few words, are dropped. Groq's `no_speech_prob` is always 0; don't rely on it.
+- **On silence it also echoes the prompt**, so the vocabulary comes back as the transcript. `vocabulary::is_prompt_echo` catches that.
+- **The prompt is preceding text, not instructions.** Anything phrased as an instruction leaks into the output as spoken words. Send a bare comma-separated list.
+- **It silently drops the prompt past 224 tokens.** `vocabulary::whisper_prompt` cuts at a term boundary first. Its estimate deliberately counts too many tokens, because names split into more of them than prose does.
 
-## Extension Development
+Polishing has no such limit and always gets the full vocabulary, or it "corrects" unusual names away.
 
-The GNOME extension is plain JavaScript/GJS in `extension/`. After editing, reinstall with `bash install.sh` and restart GNOME Shell (Alt+F2 → `r` on X11, or log out/in on Wayland).
+## Desktops
+
+- GNOME has no wlr-layer-shell, so the overlay can't run there and exits cleanly; the extension does its job.
+- Clients can't read keys globally on Wayland. Hotkeys come from the extension on GNOME, the GlobalShortcuts portal, or the compositor's own binds running `transcriber toggle`. Never read `/dev/input`.
+- GNOME Shell loads extension code only at login, so after an update an old extension talks to a new daemon until then.
+- Reference notes on GNOME's design guidelines and libadwaita are in `docs/HIG/` and `docs/libadwaita/`.
+
+## Packaging
+
+- `scripts/installer.sh` is the only script that installs, updates or removes files. `install.sh`, `update.sh` and `install-remote.sh` get the files ready and call it.
+- The units in `deploy/` and in `nix/hm-module.nix` describe the same services. Change both. The daemon's sandbox lets it write only to its config and data directories.
+- The home-manager module merges into `config.json` with `nix/merge-config.sh`, using `transcriber-config-upgrade` (from core) to translate version 1 keys first: in a file that has both, version 1 keys win.
+- Release: bump the version in `Cargo.toml`, update the changelog, push the tag `v<version>`.

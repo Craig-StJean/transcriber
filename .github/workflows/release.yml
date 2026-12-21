@@ -45,6 +45,7 @@ jobs:
         run: |
           source "$HOME/.cargo/env"
           cargo build --release --locked \
+            -p transcriber-cli \
             -p transcriber-daemon \
             -p transcriber-settings \
             -p transcriber-overlay
@@ -53,21 +54,20 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           STAGING="transcriber-${VERSION}"
-          mkdir -p "${STAGING}/bin" "${STAGING}/deploy" "${STAGING}/extension" "${STAGING}/scripts"
+          mkdir -p "${STAGING}/bin" "${STAGING}/scripts"
 
-          cp target/release/transcriber-daemon   "${STAGING}/bin/"
-          cp target/release/transcriber-settings  "${STAGING}/bin/"
-          cp target/release/transcriber-overlay   "${STAGING}/bin/"
-
-          cp deploy/*.service deploy/*.desktop deploy/*.timer "${STAGING}/deploy/"
-
-          cp -r extension/.                             "${STAGING}/extension/"
-          cp scripts/check-update.sh                    "${STAGING}/scripts/"
-
+          for name in transcriber transcriber-daemon transcriber-settings transcriber-overlay; do
+            cp "target/release/${name}" "${STAGING}/bin/"
+          done
+          cp -r deploy extension LICENSE install-remote.sh "${STAGING}/"
+          rm -rf "${STAGING}/extension/tests"
+          cp scripts/installer.sh "${STAGING}/scripts/"
+          # What tells the installer that this is a release.
           echo "${VERSION}" > "${STAGING}/VERSION"
 
           tar czf "transcriber-${VERSION}.tar.gz" "${STAGING}"
-          # Installers refuse a tarball that doesn't match this file.
+          # install-remote.sh finds the tarball's name here, and refuses one
+          # that doesn't match.
           sha256sum "transcriber-${VERSION}.tar.gz" > SHA256SUMS
           echo "TARBALL=transcriber-${VERSION}.tar.gz" >> "$GITHUB_ENV"
 

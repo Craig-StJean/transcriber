@@ -1,8 +1,8 @@
 name: CI
 
-# Lint + test gate for every push and PR. The Nix workflow (nix.yml) builds
-# the flake; this one checks formatting, clippy and tests with the same
-# system packages the Fedora release build uses (see release.yml).
+# Clippy and tests for every crate, with the system packages the release build
+# uses (see release.yml), and eslint for the extension. The shell scripts, the
+# home-manager module and the extension's tests are flake checks (nix.yml).
 
 on:
   push:
@@ -60,11 +60,3 @@ jobs:
         run: |
           npm install --no-save --no-package-lock --prefix .github eslint@9 @eslint/js@9
           .github/node_modules/.bin/eslint --config .github/eslint.config.mjs extension/
-
-  shell:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: shellcheck
-        run: shellcheck install.sh install-remote.sh update.sh scripts/*.sh

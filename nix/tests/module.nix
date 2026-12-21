@@ -51,7 +51,7 @@ let
   storeKey = eval { config.providers.groq.api_key_file = "${builtins.storeDir}/x/key"; };
 
   results = {
-    "nothing declared: the file is left alone" = !(plain.home.activation ? transcriberConfig);
+    "nothing declared: the file is left alone" = !(plain.home.activation ? transcriberMergeConfig);
     "nothing declared: no warnings" = plain.warnings == [ ] && !(fails plain);
     "the sandbox lets the daemon write its files" =
       (daemon plain).ReadWritePaths == [ "/home/u/.config/transcriber" "/home/u/.local/share/transcriber" ];
@@ -66,7 +66,7 @@ let
   failed = lib.attrNames (lib.filterAttrs (_: ok: !ok) results);
 
   # Read from the activation script itself, without building what it runs.
-  script = full.home.activation.transcriberConfig.data;
+  script = full.home.activation.transcriberMergeConfig.data;
   declared = lib.findFirst (lib.hasInfix "transcriber-config.json") null (lib.splitString " " (lib.replaceStrings [ "\n" ] [ " " ] script));
 in
 assert lib.assertMsg (failed == [ ]) "module checks failed: ${lib.concatStringsSep "; " failed}";

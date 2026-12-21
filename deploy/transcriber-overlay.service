@@ -15,9 +15,9 @@ ExecStart=%h/.local/bin/transcriber-overlay
 Restart=on-failure
 RestartSec=3s
 
-# WAYLAND_DISPLAY comes from the session environment the compositor imports
-# into the systemd user manager (uwsm, KDE and GNOME do this; on Sway add
-# `exec systemctl --user import-environment WAYLAND_DISPLAY` to its config).
+# WAYLAND_DISPLAY and the compositor's own socket come from the environment
+# the session gives the systemd user manager. GNOME, KDE and uwsm do that;
+# the README's troubleshooting section has the command for others.
 Environment=RUST_LOG=info
 
 # Kept minimal: the overlay needs the Wayland socket, the session bus and the

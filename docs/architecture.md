@@ -6,7 +6,7 @@ Press a hotkey, speak, press it again, and the text lands in the window you were
 core       config, provider definitions, session state machine, events, delivery rules (no audio, network, D-Bus or GUI)
 client     the Rust D-Bus client: typed proxy + one ordered stream of updates
 daemon     microphone → disk → phrase splitter → transcribe → polish → deliver; owns history
-cli        `transcriber`: toggle, cancel, recover, history, offline models, install
+cli        `transcriber`: toggle, cancel, recover, history, vocabulary, offline models
 overlay    on-screen meter, hotkeys and delivery for Hyprland, Sway and KDE
 app        `transcriber-settings`: configuration, history, status
 extension  the overlay's counterpart inside GNOME Shell (JavaScript)
