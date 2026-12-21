@@ -22,15 +22,23 @@ use transcriber_core::config;
 /// How often to look for recordings past their time while nothing happens.
 const PURGE_EVERY: Duration = Duration::from_secs(600);
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         println!("transcriber-daemon {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .init();
+    // While there is only one thread: this may set an environment variable.
+    audio::capture::provide_cookie(&config::data_dir());
+    tokio::runtime::Runtime::new()?.block_on(run())
+}
+
+async fn run() -> Result<()> {
+    // The PulseAudio client calls every ordinary goodbye an error; real ones
+    // reach us through the stream.
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+        .add_directive("pulseaudio=off".parse()?);
+    tracing_subscriber::fmt().with_env_filter(filter).init();
     // Before anything else, so that a stop during startup isn't missed.
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;

@@ -5,6 +5,9 @@
 //! individual microphones behind those servers, so a chosen one is opened
 //! through the PulseAudio protocol, which PipeWire also speaks.
 
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -15,7 +18,43 @@ use super::{Feed, Microphone, Opened};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// The length sound servers insist on, though they let their own user in
+/// whatever the content.
+const COOKIE_LEN: usize = 256;
+
 pub struct SystemMicrophone;
+
+/// Make sure the PulseAudio client finds a cookie to present. Without one it
+/// sends an empty one, and the server hangs up. PipeWire never creates the
+/// file, and the client doesn't look in `$XDG_CONFIG_HOME`.
+pub fn provide_cookie(dir: &Path) {
+    let var  = |name| std::env::var_os(name).map(PathBuf::from);
+    let home = var("HOME").unwrap_or_default();
+    let usual = [
+        var("PULSE_COOKIE"),
+        var("XDG_CONFIG_HOME").map(|d| d.join("pulse/cookie")),
+        Some(home.join(".config/pulse/cookie")),
+        Some(home.join(".pulse-cookie")),
+    ];
+    let found = usual.into_iter().flatten().find(|p| is_cookie(p));
+    if let Some(path) = found.or_else(|| make_cookie(dir).ok()) {
+        std::env::set_var("PULSE_COOKIE", path);
+    }
+}
+
+fn is_cookie(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() == COOKIE_LEN as u64)
+}
+
+fn make_cookie(dir: &Path) -> std::io::Result<PathBuf> {
+    let path = dir.join("pulse-cookie");
+    if !is_cookie(&path) {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+        file.write_all(&[0; COOKIE_LEN])?;
+    }
+    Ok(path)
+}
 
 impl Microphone for SystemMicrophone {
     fn open(&self, wanted: Option<&str>, rate: u32, feed: Feed) -> Result<Opened, String> {
@@ -145,5 +184,19 @@ fn on_error(feed: &Feed) -> impl FnMut(Error) + Send + 'static {
         // The stream carries on after these.
         ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged => tracing::debug!("microphone: {e}"),
         _ => feed.lost(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_made_up_cookie_has_the_right_length() {
+        let dir  = tempfile::tempdir().unwrap();
+        let path = make_cookie(&dir.path().join("new")).unwrap();
+        assert!(is_cookie(&path));
+        std::fs::write(&path, "short").unwrap();
+        assert!(is_cookie(&make_cookie(path.parent().unwrap()).unwrap()));
     }
 }
