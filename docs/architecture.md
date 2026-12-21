@@ -12,7 +12,7 @@ app        `transcriber-settings`: configuration, history, status
 extension  the overlay's counterpart inside GNOME Shell (JavaScript)
 ```
 
-Front ends are thin. They draw what the daemon says, put the text where it says, and report how that went. They never read `history.db`, and only the settings app writes `config.json`.
+Front ends are thin. They draw what the daemon says, put the text where it says, and report how that went. They never read `history.db`. `config.json` is written by the settings app, by `transcriber vocab remove`, and by the daemon for `AddVocabulary`, always through `core::config::update`.
 
 ## A session
 

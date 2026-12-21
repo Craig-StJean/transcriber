@@ -81,9 +81,8 @@
           # overlay: wlr-layer-shell window placement.
           gtk4-layer-shell
 
-          # overlay: Wayland text injection via enigo, plus general Wayland client.
+          # overlay: Wayland client.
           wayland
-          libxkbcommon
         ];
 
         transcriber = rustPlatform.buildRustPackage {

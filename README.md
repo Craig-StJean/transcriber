@@ -87,7 +87,7 @@ bash install-remote.sh
 
 ```bash
 # Fedora; elsewhere, the development packages of the same libraries
-sudo dnf install gcc git alsa-lib-devel gtk4-devel libadwaita-devel glib2-devel gtk4-layer-shell-devel libxkbcommon-devel
+sudo dnf install gcc git alsa-lib-devel gtk4-devel libadwaita-devel glib2-devel gtk4-layer-shell-devel
 
 git clone https://github.com/Craig-StJean/transcriber
 bash transcriber/install.sh
@@ -152,7 +152,7 @@ Set `delivery.mode`, or choose it in the settings app:
 
 Text goes to the window you started in, even if you have moved on; turn off `delivery.to_start_window` to use whichever has focus at the end. If it can't be delivered safely, for instance because that window is closed, it is copied instead and the overlay says so.
 
-KDE doesn't let apps press keys or say which window has focus, so there the text is copied, and per-app styles don't apply.
+KDE doesn't say which window has focus. There, text goes to whichever is focused at the end, per-app styles don't apply, and pasting always presses Ctrl+V, so in terminals the text usually ends up copied. `type` copies too.
 
 ## Settings
 
