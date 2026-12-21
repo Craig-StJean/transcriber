@@ -1,24 +1,11 @@
 {
-  description = "Transcriber — native Linux voice-to-text with global hotkey (Hyprland / wlroots / KDE)";
+  description = "Transcriber: press a hotkey, speak, and the text lands in the window you were in";
 
   inputs = {
-    # This used to pin `staging-next`, because the settings app needs
-    # `libadwaita-rs` v1_9 features (see app/Cargo.toml) and libadwaita 1.9.0
-    # had not reached a release channel yet. That is over: 1.9.2 shipped in
-    # nixos-26.05 (and nixos-unstable), so the pin came off on 2026-08-10.
-    #
-    # Do not put it back. staging-next is a mass-rebuild integration branch —
-    # it is routinely mid-rebuild, uncached, and can fail to evaluate outright,
-    # which is a poor thing to hand anyone consuming this flake. It also forced
-    # every consumer to carry a second, parallel nixpkgs closure, because a
-    # `follows` onto a release channel could not satisfy the libadwaita
-    # requirement.
-    #
-    # A release channel rather than nixos-unstable so a standalone `nix build`
-    # of this repo is reproducible-ish and cache-warm. Consumers that set
-    # `inputs.nixpkgs.follows` (as system-config does) override this anyway, so
-    # it only governs direct `nix build` / `nix run` of this flake. Bump it when
-    # moving to a newer NixOS release.
+    # A release channel, so a standalone build is cached. It has to be 26.05 or
+    # newer: the settings app needs libadwaita 1.9. (Not staging-next, which is
+    # uncached and at times doesn't evaluate.) Consumers that set
+    # `inputs.nixpkgs.follows` override this.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
@@ -46,6 +33,18 @@
         # Single source of truth for the version: the workspace Cargo.toml.
         cargoVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
+        inherit (pkgs) lib;
+
+        # Only what the build reads, so editing docs doesn't rebuild it.
+        src = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.difference
+            (lib.fileset.unions [
+              ./Cargo.toml ./Cargo.lock ./core ./client ./cli ./daemon ./app ./overlay ./extension
+            ])
+            (lib.fileset.maybeMissing ./extension/tests);
+        };
+
         rustPlatform = pkgs.makeRustPlatform {
           cargo = rustToolchain;
           rustc = rustToolchain;
@@ -60,9 +59,8 @@
           wrapGAppsHook4
         ];
 
-        # Runtime + link-time C libs the three binaries collectively need.
-        # Listing all of them in one derivation is harmless: each binary only
-        # links what it actually references.
+        # C libraries the binaries need between them; each links only what it
+        # uses.
         buildInputs = with pkgs; [
           # daemon: audio capture via cpal → ALSA backend.
           alsa-lib
@@ -92,41 +90,91 @@
           pname = "transcriber";
           version = cargoVersion;
 
-          src = ./.;
+          inherit src;
           cargoLock.lockFile = ./Cargo.lock;
 
-          inherit nativeBuildInputs buildInputs;
+          nativeBuildInputs = nativeBuildInputs ++ [ pkgs.installShellFiles ];
+          inherit buildInputs;
 
-          # Build only our three workspace binaries; skip dependency dev-targets.
-          cargoBuildFlags = [
-            "-p" "transcriber-daemon"
-            "-p" "transcriber-overlay"
-            "-p" "transcriber-settings"
-          ];
-
-          # Run every workspace crate's tests as part of the build. They are
-          # pure logic (no display or network), so they run in the Nix sandbox;
-          # buildInputs above already carries every C library the test
-          # harnesses link (incl. gtk4-layer-shell for the overlay).
-          doCheck = true;
+          # The tests need no display, network or sound, so they run in the
+          # Nix sandbox.
+          cargoBuildFlags = [ "--workspace" ];
           cargoTestFlags = [ "--workspace" ];
 
-          # wrapGAppsHook4 will wrap every binary in $out/bin. The daemon doesn't
-          # need GTK env, but wrapping is harmless for it. We just need the GTK
-          # binaries (overlay, settings) to find their runtime resources.
+          postInstall = ''
+            # Only for the home-manager module, so not on PATH.
+            mkdir -p $out/libexec
+            mv $out/bin/transcriber-config-upgrade $out/libexec/
+
+            ext=$out/share/gnome-shell/extensions/transcriber@local
+            mkdir -p $ext
+            cp -r extension/. $ext/
+            glib-compile-schemas $ext/schemas
+          '' + lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+            for shell in bash zsh fish; do
+              $out/bin/transcriber completions $shell > completion.$shell || true
+              if [ -s completion.$shell ]; then
+                installShellCompletion --cmd transcriber --$shell completion.$shell
+              fi
+            done
+          '';
 
           meta = with pkgs.lib; {
-            description = "Native Linux voice-to-text tool with global hotkey";
+            description = "Voice-to-text for Linux desktops, on a global hotkey";
             homepage = "https://github.com/Craig-StJean/transcriber";
             license = licenses.mit;
             platforms = platforms.linux;
-            mainProgram = "transcriber-settings";
+            mainProgram = "transcriber";
           };
         };
+
+        # Just the helper the merge script needs, so its check takes seconds.
+        configUpgrade = rustPlatform.buildRustPackage {
+          pname = "transcriber-config-upgrade";
+          version = cargoVersion;
+          inherit src;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" "transcriber-core" ];
+          cargoTestFlags = [ "-p" "transcriber-core" ];
+        };
+
+        # A check that runs `script` in a copy of the shell scripts and what
+        # they install.
+        check = name: tools: script: pkgs.runCommand "transcriber-${name}" {
+          nativeBuildInputs = tools;
+          files = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [
+              ./install.sh ./install-remote.sh ./update.sh ./scripts ./nix ./deploy ./extension ./Cargo.toml
+            ];
+          };
+        } ''
+          cd $files
+          ${script}
+          touch $out
+        '';
       in {
         packages = {
           default = transcriber;
           transcriber = transcriber;
+        };
+
+        checks = {
+          package = transcriber;
+
+          merge-config = check "merge-config" [ configUpgrade pkgs.jq ] ''
+            bash nix/tests/merge-config.sh nix/merge-config.sh
+          '';
+
+          module = import ./nix/tests/module.nix { inherit self pkgs; };
+
+          installer = check "installer" [ pkgs.glib.dev pkgs.curl ] ''
+            bash scripts/tests/installer.sh
+          '';
+
+          shellcheck = check "shellcheck" [ pkgs.shellcheck ] ''
+            shellcheck install.sh install-remote.sh update.sh scripts/*.sh scripts/tests/*.sh nix/*.sh nix/tests/*.sh
+          '';
         };
 
         # `nix develop` — full build environment for `cargo build` locally.

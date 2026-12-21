@@ -17,7 +17,11 @@ ExecStartPre=+/bin/sh -c 'for d in "%E" "$${XDG_DATA_HOME:-%h/.local/share}"; do
 ExecStart=%h/.local/bin/transcriber-daemon
 Restart=on-failure
 RestartSec=3s
+# Time to finish writing a recording that a stop interrupts.
+TimeoutStopSec=15s
 
+# Offline transcription runs whisper.cpp's whisper-cli from PATH. If yours is
+# somewhere else, set TRANSCRIBER_WHISPER_CLI in a drop-in.
 Environment=RUST_LOG=info
 
 # Hardening. No ProtectHome=: audio goes through PipeWire/PulseAudio sockets

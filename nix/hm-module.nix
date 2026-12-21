@@ -4,6 +4,7 @@ flake:
 let
   cfg = config.programs.transcriber;
   system = pkgs.stdenv.hostPlatform.system;
+  json = pkgs.formats.json { };
 
   # Where the daemon keeps its files. Passed to the units explicitly so the
   # daemon's paths and its sandbox's ReadWritePaths can't disagree.
@@ -37,29 +38,33 @@ let
     done
   '';
 
-  # Merges the declared `config` attrs onto the existing config.json (declared
-  # fields win, recursively), keeping it a regular 0600 file the settings GUI
-  # can still save to. Replaces a store symlink left by older versions of
-  # this module.
-  declaredConfig = pkgs.writeText "transcriber-config.json" (builtins.toJSON cfg.config);
-  mergeConfig = pkgs.writeShellScript "transcriber-merge-config" ''
-    set -eu
-    dir="$1"
-    file="$dir/config.json"
-    ${pkgs.coreutils}/bin/mkdir -p "$dir"
-    existing='{}'
-    if [ -f "$file" ]; then
-      # Unparseable file degrades to {} rather than failing activation.
-      existing="$(${pkgs.jq}/bin/jq -c '.' "$file" 2>/dev/null || true)"
-      [ -n "$existing" ] || existing='{}'
-    fi
-    tmp="$(${pkgs.coreutils}/bin/mktemp "$dir/.config.json.XXXXXX")"   # mode 0600
-    trap '${pkgs.coreutils}/bin/rm -f -- "$tmp"' EXIT
-    printf '%s' "$existing" \
-      | ${pkgs.jq}/bin/jq -s '.[0] * .[1]' - ${declaredConfig} > "$tmp"
-    ${pkgs.coreutils}/bin/mv -f "$tmp" "$file"
-    trap - EXIT
-  '';
+  # Unset key files are left out, so they don't blank one set in the GUI.
+  declared = cfg.config // {
+    providers = lib.mapAttrs
+      (_: p: lib.filterAttrs (n: v: !(n == "api_key_file" && v == null)) p)
+      cfg.config.providers;
+  };
+  declaredFile = pkgs.writeText "transcriber-config.json" (builtins.toJSON declared);
+  mergeConfig = pkgs.writeShellApplication {
+    name = "transcriber-merge-config";
+    runtimeInputs = with pkgs; [ coreutils diffutils gnugrep jq ];
+    text = ''
+      PATH="${cfg.package}/libexec:$PATH"
+    '' + builtins.readFile ./merge-config.sh;
+  };
+
+  sections = [
+    "version" "providers" "transcription" "polish" "vocabulary" "recording"
+    "delivery" "history" "overlay"
+  ];
+  oldKeys = lib.subtractLists sections (lib.attrNames cfg.config);
+  keyFiles = lib.filter (f: f != null)
+    (lib.mapAttrsToList (_: p: p.api_key_file) cfg.config.providers);
+  isSet = v: v != null && v != "";
+  inlineKeys =
+    map (id: "providers.${id}.api_key")
+      (lib.attrNames (lib.filterAttrs (_: p: isSet (p.api_key or null)) cfg.config.providers))
+    ++ lib.filter (k: lib.hasSuffix "api_key" k && isSet cfg.config.${k}) oldKeys;
 in {
 
   options.programs.transcriber = {
@@ -79,8 +84,9 @@ in {
       type = lib.types.bool;
       default = true;
       description = ''
-        Install and run the Wayland overlay (VU meter + recording indicator).
-        Required for usable feedback on Hyprland / Sway / KDE.
+        Run the overlay, which shows the recording and delivers the text on
+        Hyprland, Sway and KDE. Without it nothing puts the text anywhere, unless
+        you use the GNOME extension.
       '';
     };
 
@@ -94,11 +100,11 @@ in {
       type = lib.types.bool;
       default = true;
       description = ''
-        Install the daemon's systemd unit with WantedBy=graphical-session.target
-        so it starts with the desktop session. Requires Hyprland to be started
-        via uwsm (or another systemd-managed launcher). If you launch Hyprland
-        directly, set this to false and add the equivalent `exec-once = ...`
-        lines to hyprland.conf instead.
+        Start the daemon and overlay with graphical-session.target. GNOME, KDE,
+        uwsm and home-manager's Hyprland and Sway modules all start that
+        target. If your compositor doesn't, have it run
+        `systemctl --user start transcriber-overlay.service`; the daemon starts
+        on first use either way.
       '';
     };
 
@@ -114,28 +120,55 @@ in {
       '';
     };
 
+    offline = {
+      enable = lib.mkEnableOption "offline transcription with whisper.cpp (models are downloaded separately)";
+
+      package = lib.mkPackageOption pkgs "whisper-cpp" {
+        extraDescription = "Override it for GPU support, e.g. `pkgs.whisper-cpp-vulkan`.";
+      };
+    };
+
     config = lib.mkOption {
-      type = lib.types.nullOr (lib.types.attrsOf lib.types.anything);
+      type = lib.types.nullOr (lib.types.submodule {
+        freeformType = json.type;
+        options.providers = lib.mkOption {
+          default = { };
+          description = "Transcription and polishing services, by id.";
+          type = lib.types.attrsOf (lib.types.submodule {
+            freeformType = json.type;
+            options.api_key_file = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = lib.literalExpression "config.sops.secrets.groq-api-key.path";
+              description = ''
+                File to read this provider's API key from when it is needed.
+                Takes precedence over a key entered in the settings app.
+              '';
+            };
+          });
+        };
+      });
       default = null;
       example = lib.literalExpression ''
         {
-          provider = "groq";
-          groq_api_key = "sk-...";
-          model = "whisper-large-v3-turbo";
-          language = "en";
+          providers.groq.api_key_file = config.sops.secrets.groq-api-key.path;
+          transcription.language = "en";
+          delivery.mode = "paste";
+          polish.enabled = true;
         }
       '';
       description = ''
-        Fields to merge into `''${xdg.configHome}/transcriber/config.json` on every
-        home-manager switch. The merge is recursive and the declared values
-        win; every field you don't declare keeps whatever is on disk, so
-        settings changed in the GUI survive unless they are declared here.
-        The file stays a regular, writable file (mode 0600), created if
-        missing. Leave null to leave the file entirely to the daemon and GUI.
+        Settings to merge into `''${xdg.configHome}/transcriber/config.json` on every
+        home-manager switch. Objects merge key by key and declared values win;
+        whatever you don't declare keeps its value on disk, so settings changed
+        in the GUI survive. Lists are replaced as a whole. The file stays a
+        regular, writable file (mode 0600). A file that can't be parsed is left
+        alone, with a warning.
 
-        These values are copied into the world-readable Nix store, so don't
-        put API keys here — write them from a secret file in your own
-        activation script instead.
+        Leave null to leave the file entirely to the daemon and the GUI.
+
+        These values are copied into the world-readable Nix store: use
+        `providers.<id>.api_key_file` for API keys, never `api_key`.
       '';
     };
   };
@@ -143,15 +176,37 @@ in {
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ];
 
-    warnings = lib.optional (cfg.waylandDisplay != null) ''
-      programs.transcriber.waylandDisplay is deprecated and ignored: the
-      services now inherit WAYLAND_DISPLAY from the session environment.
-      Remove it from your configuration.
-    '';
+    warnings =
+      lib.optional (cfg.waylandDisplay != null) ''
+        programs.transcriber.waylandDisplay is deprecated and ignored: the
+        services now inherit WAYLAND_DISPLAY from the session environment.
+        Remove it from your configuration.
+      ''
+      ++ lib.optionals (cfg.config != null) (
+        lib.optional (inlineKeys != [ ]) ''
+          programs.transcriber.config contains API keys (${lib.concatStringsSep ", " inlineKeys}).
+          They end up in the Nix store, which every user of this machine can
+          read. Use providers.<id>.api_key_file instead.
+        ''
+        ++ lib.optional (oldKeys != [ ]) ''
+          programs.transcriber.config: ${lib.concatStringsSep ", " oldKeys} are not sections of
+          the current config format. Version 1 keys still work; anything else is
+          ignored. See the README for the current names.
+        ''
+      );
 
-    # DBus activation: lets the daemon start on first method call (e.g. the
-    # Hyprland hotkey bound to `dbus-send ... StartRecording`) without having
-    # to be running already.
+    assertions = lib.optional (cfg.config != null) {
+      assertion = lib.all (f: lib.hasPrefix "/" f && !lib.hasPrefix builtins.storeDir f) keyFiles;
+      message = ''
+        programs.transcriber.config.providers.<id>.api_key_file must be the
+        absolute path of a file outside the Nix store, as sops-nix and agenix
+        provide. Write it as a string, not a path literal, which would copy the
+        key into the store.
+      '';
+    };
+
+    # DBus activation: the first call (e.g. a hotkey running `transcriber
+    # toggle`) starts the daemon if it isn't running yet.
     xdg.dataFile."dbus-1/services/org.transcriber.Daemon.service".text = dbusServiceText;
 
     # ── Daemon ──────────────────────────────────────────────────────────────
@@ -169,7 +224,11 @@ in {
         ExecStart = "${cfg.package}/bin/transcriber-daemon";
         Restart = "on-failure";
         RestartSec = 3;
-        Environment = [ "RUST_LOG=info" ] ++ xdgEnvironment;
+        # Time to finish writing a recording that a stop interrupts.
+        TimeoutStopSec = 15;
+        Environment = [ "RUST_LOG=info" ] ++ xdgEnvironment
+          ++ lib.optional cfg.offline.enable
+            "TRANSCRIBER_WHISPER_CLI=${lib.getExe' cfg.offline.package "whisper-cli"}";
 
         # Hardening. No ProtectHome: audio goes through PipeWire/PulseAudio
         # sockets under $XDG_RUNTIME_DIR, and the config/data dirs are in $HOME.
@@ -200,8 +259,8 @@ in {
         RestartSec = 3;
         # XDG dirs as for the daemon: the overlay reads config.json too.
         Environment = [ "RUST_LOG=info" ] ++ xdgEnvironment;
-        # Kept minimal: needs the Wayland socket, the session bus and the
-        # virtual-keyboard protocol for direct text injection.
+        # Kept minimal: it needs the Wayland socket, the session bus and the
+        # virtual keyboard.
         NoNewPrivileges = true;
       };
       Install = lib.mkIf cfg.autostart {
@@ -231,7 +290,10 @@ in {
     # settings GUI can keep saving to it. See the `config` option.
     home.activation.transcriberConfig = lib.mkIf (cfg.config != null)
       (lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-        run ${mergeConfig} ${lib.escapeShellArg configDir}
+        run ${lib.getExe mergeConfig} ${lib.escapeShellArg configDir} ${declaredFile}
+        # A running daemon picks the change up; a stopped one isn't started.
+        run --silence ${pkgs.systemd}/bin/busctl --user --auto-start=no call \
+          org.transcriber.Daemon /org/transcriber/Daemon org.transcriber.Daemon ReloadConfig || true
       '');
   };
 }

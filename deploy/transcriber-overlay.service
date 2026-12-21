@@ -21,7 +21,7 @@ RestartSec=3s
 Environment=RUST_LOG=info
 
 # Kept minimal: the overlay needs the Wayland socket, the session bus and the
-# virtual-keyboard protocol for direct text injection.
+# virtual keyboard.
 NoNewPrivileges=yes
 
 [Install]
