@@ -69,7 +69,7 @@ impl OverlayWindow {
     /// keyboard.
     pub fn new(app: &gtk4::Application, on_escape: impl Fn() + 'static) -> Self {
         let css = gtk4::CssProvider::new();
-        css.load_from_data(STYLE);
+        css.load_from_string(STYLE);
         gtk4::style_context_add_provider_for_display(
             &gtk4::gdk::Display::default().expect("no GDK display"),
             &css,

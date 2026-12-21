@@ -72,12 +72,13 @@ async fn run() -> Result<()> {
         store:    Arc::new(store),
     });
 
+    let unsettled = engine.unsettled();
     let _conn = dbus::serve(dbus::Interface::new(engine.clone(), http), outgoing).await?;
     tracing::info!("transcriber-daemon {} is ready", env!("CARGO_PKG_VERSION"));
 
     let housekeeping = engine.clone();
     tokio::spawn(async move {
-        housekeeping.adopt_leftovers().await;
+        housekeeping.adopt_leftovers(unsettled).await;
         loop {
             tokio::time::sleep(PURGE_EVERY).await;
             housekeeping.purge().await;

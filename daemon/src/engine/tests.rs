@@ -320,13 +320,16 @@ async fn a_recording_cut_off_by_a_shutdown_is_found_by_the_next_run() {
 
     tokio::time::sleep(Duration::from_millis(5)).await;
     let next = World::at(Ok(config()), dir);
-    next.engine.adopt_leftovers().await;
-    let rows = next.store.query("", 10, 0).unwrap();
-    assert_eq!(rows.iter().map(|r| (r.status.as_str(), r.duration_ms.unwrap())).collect::<Vec<_>>(), [("interrupted", 3000), ("interrupted", 2000)]);
-    assert_eq!(next.spooled(), 0);
-    next.engine.recover_last().await.unwrap();
+    // Someone is quick to ask for it back, before the files were looked at.
+    let (unsettled, engine) = (next.engine.unsettled(), next.engine.clone());
+    let recovery = tokio::spawn(async move { engine.recover_last().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    next.engine.adopt_leftovers(unsettled).await;
+    recovery.await.unwrap().unwrap();
     next.until_state("Done").await;
-    assert_eq!(next.store.get(rows[0].id).unwrap().unwrap().status, "ok");
+    let rows = next.store.query("", 10, 0).unwrap();
+    assert_eq!(rows.iter().map(|r| (r.status.as_str(), r.duration_ms.unwrap())).collect::<Vec<_>>(), [("ok", 3000), ("interrupted", 2000)]);
+    assert_eq!(next.spooled(), 0);
 }
 
 // ── Microphone trouble ───────────────────────────────────────────────────────

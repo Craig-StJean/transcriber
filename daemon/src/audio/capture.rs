@@ -73,7 +73,7 @@ impl Microphone for SystemMicrophone {
     }
 
     fn list(&self) -> Result<Vec<String>, String> {
-        Ok(microphones()?.into_iter().map(|(name, _)| name).collect())
+        Ok(microphones(sound_server())?.into_iter().map(|(name, _)| name).collect())
     }
 }
 
@@ -82,7 +82,7 @@ fn open_default(rate: u32, feed: &Feed) -> Result<cpal::Stream, String> {
     for id in [HostId::Alsa, HostId::PulseAudio] {
         let Ok(host) = cpal::host_from_id(id) else { continue };
         let Some(device) = host.default_input_device() else { continue };
-        match start(&device, rate, feed) {
+        match start(&device, id, rate, feed) {
             Ok(stream) => return Ok(stream),
             Err(e) => {
                 tracing::info!("default microphone via {id:?}: {e}");
@@ -94,19 +94,23 @@ fn open_default(rate: u32, feed: &Feed) -> Result<cpal::Stream, String> {
 }
 
 fn open_named(name: &str, rate: u32, feed: &Feed) -> Result<cpal::Stream, String> {
-    let (_, device) = microphones()?
+    let host = sound_server();
+    let (_, device) = microphones(host)?
         .into_iter()
         .find(|(label, d)| label == name || d.id().is_ok_and(|id| id.id() == name))
         .ok_or("not connected")?;
-    start(&device, rate, feed)
+    start(&device, host, rate, feed)
+}
+
+/// Where microphones have names, if there is such a thing here.
+fn sound_server() -> HostId {
+    if cpal::host_from_id(HostId::PulseAudio).is_ok() { HostId::PulseAudio } else { HostId::Alsa }
 }
 
 /// Every microphone with the name it goes by. Names are the readable ones the
 /// desktop shows; twins get their technical name added.
-fn microphones() -> Result<Vec<(String, cpal::Device)>, String> {
-    let host = cpal::host_from_id(HostId::PulseAudio)
-        .or_else(|_| cpal::host_from_id(HostId::Alsa))
-        .map_err(|e| e.to_string())?;
+fn microphones(host: HostId) -> Result<Vec<(String, cpal::Device)>, String> {
+    let host = cpal::host_from_id(host).map_err(|e| e.to_string())?;
     let mut found: Vec<(String, String, cpal::Device)> = Vec::new();
     for device in host.input_devices().map_err(|e| e.to_string())? {
         let Ok(id) = device.id() else { continue };
@@ -123,19 +127,27 @@ fn microphones() -> Result<Vec<(String, cpal::Device)>, String> {
     Ok(found.into_iter().map(|(n, id, d)| (if twin(&n) { format!("{n} ({id})") } else { n }, d)).collect())
 }
 
+/// How much audio to get at a time. Left to itself, a PulseAudio server sends
+/// up to two seconds at once: recording would seem to start late, and the end
+/// would still be with the server when the microphone closes. ALSA's own
+/// choice is small, and overriding it upsets PipeWire.
+fn piece(host: HostId, rate: u32) -> cpal::BufferSize {
+    if host == HostId::PulseAudio { cpal::BufferSize::Fixed(rate / 50) } else { cpal::BufferSize::Default }
+}
+
 /// Start a stream of mono samples at `rate`.
 ///
 /// Asks for exactly that first, which the sound servers convert for us. Bare
 /// ALSA devices don't, so fall back to the device's own format and convert
 /// here.
-fn start(device: &cpal::Device, rate: u32, feed: &Feed) -> Result<cpal::Stream, String> {
-    let wanted = cpal::StreamConfig { channels: 1, sample_rate: rate, buffer_size: cpal::BufferSize::Default };
+fn start(device: &cpal::Device, host: HostId, rate: u32, feed: &Feed) -> Result<cpal::Stream, String> {
+    let wanted = cpal::StreamConfig { channels: 1, sample_rate: rate, buffer_size: piece(host, rate) };
     let to = feed.clone();
     let stream = device
         .build_input_stream(wanted, move |data: &[f32], _| to.audio(data.to_vec()), on_error(feed), Some(OPEN_TIMEOUT))
         .or_else(|e| {
             tracing::info!("no mono {rate} Hz from the microphone ({e}); converting from its own format");
-            start_converting(device, rate, feed)
+            start_converting(device, host, rate, feed)
         })
         .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
@@ -144,9 +156,9 @@ fn start(device: &cpal::Device, rate: u32, feed: &Feed) -> Result<cpal::Stream, 
     Ok(stream)
 }
 
-fn start_converting(device: &cpal::Device, rate: u32, feed: &Feed) -> Result<cpal::Stream, Error> {
+fn start_converting(device: &cpal::Device, host: HostId, rate: u32, feed: &Feed) -> Result<cpal::Stream, Error> {
     let own    = device.default_input_config()?;
-    let config = own.config();
+    let config = cpal::StreamConfig { buffer_size: piece(host, own.sample_rate()), ..own.config() };
     match own.sample_format() {
         SampleFormat::F32 => convert::<f32>(device, config, rate, feed),
         SampleFormat::I16 => convert::<i16>(device, config, rate, feed),

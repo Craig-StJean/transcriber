@@ -135,7 +135,7 @@ fn say(e: anyhow::Error) -> String {
 }
 
 /// Counts a session as unsettled for as long as it lives.
-struct Unsettled(Arc<Engine>);
+pub struct Unsettled(Arc<Engine>);
 
 impl Drop for Unsettled {
     fn drop(&mut self) {
@@ -184,7 +184,8 @@ impl Engine {
         self.cell().machine.state()
     }
 
-    fn unsettled(self: &Arc<Self>) -> Unsettled {
+    /// Makes `recover_last` wait for as long as the result exists.
+    pub fn unsettled(self: &Arc<Self>) -> Unsettled {
         self.unsettled.send_modify(|n| *n += 1);
         Unsettled(self.clone())
     }
@@ -497,9 +498,9 @@ impl Engine {
 
     /// Give recordings that an earlier run left unfinished a history row.
     /// Only call this as the one daemon on the bus: another's recording in
-    /// progress looks the same.
-    pub async fn adopt_leftovers(self: &Arc<Self>) {
-        let _unsettled = self.unsettled();
+    /// progress looks the same. `unsettled` has to be from before the first
+    /// call could come in: it may be the very `RecoverLast` that started this.
+    pub async fn adopt_leftovers(self: &Arc<Self>, unsettled: Unsettled) {
         let (store, hidden, first) = (self.parts.store.clone(), !self.config().history.enabled, self.first);
         let adopted = tokio::task::spawn_blocking(move || {
             let mut adopted = 0;
@@ -517,6 +518,7 @@ impl Engine {
             tracing::info!("found {adopted} interrupted recording(s)");
             self.parts.sink.history_changed();
         }
+        drop(unsettled);
         self.purge().await;
     }
 

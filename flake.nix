@@ -99,6 +99,9 @@
           # Nix sandbox.
           cargoBuildFlags = [ "--workspace" ];
           cargoTestFlags = [ "--workspace" ];
+          # The HTTPS client won't start without certificates, even to talk to
+          # the tests' own servers.
+          nativeCheckInputs = [ pkgs.cacert ];
 
           postInstall = ''
             # Only for the home-manager module, so not on PATH.
