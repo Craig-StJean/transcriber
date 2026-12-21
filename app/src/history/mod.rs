@@ -1,4 +1,5 @@
-mod db;
+mod detail;
+pub mod entry;
 mod page;
 mod row;
 

@@ -1,202 +1,380 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::{gio, glib};
 use libadwaita as adw;
 use adw::prelude::*;
+use transcriber_client::Update;
+use transcriber_core::config::Config;
+use transcriber_core::event::Event;
+use transcriber_core::session::State;
 
-use super::checks::{active_checks, CheckResult, FixAction, StatusCheck};
-use super::connections::Connections;
-use super::last_error::LastError;
-use crate::ui;
+use super::checks::{self, Finding, Fix, Level};
+use super::connections;
+use crate::saver::AutoSaver;
+use crate::{daemon, ext_settings, format, ui};
 
-/// One check's widgets.
+const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Clone)]
+pub struct StatusPage(Rc<Inner>);
+
+struct Inner {
+    page:        adw::PreferencesPage,
+    setup:       adw::PreferencesGroup,
+    service:     CheckRow,
+    front_end:   CheckRow,
+    model:       CheckRow,
+    /// One per entry of `Config::problems`, or one saying there are none.
+    problems:    RefCell<Vec<adw::ActionRow>>,
+    connections: adw::PreferencesGroup,
+    results:     RefCell<Vec<adw::ActionRow>>,
+    test:        gtk4::Button,
+    testing:     adw::Spinner,
+    /// What was last tested, so that opening the page doesn't send the same
+    /// requests over and over.
+    tested:      RefCell<Option<Config>>,
+    error:       adw::ActionRow,
+    /// The last error and when it came.
+    last_error:  RefCell<Option<(String, i64)>>,
+    state:       Cell<State>,
+    saver:       AutoSaver,
+    toast:       adw::ToastOverlay,
+    /// Tells the window whether something here needs attention.
+    attention:   Box<dyn Fn(bool)>,
+}
+
+fn set_icon(icon: &gtk4::Image, level: Level) {
+    let (name, class) = match level {
+        Level::Good => ("object-select-symbolic", "success"),
+        Level::Bad  => ("dialog-warning-symbolic", "warning"),
+    };
+    icon.set_icon_name(Some(name));
+    icon.set_css_classes(&[class]);
+}
+
+fn finding_row(title: &str, subtitle: &str, level: Level) -> adw::ActionRow {
+    let row = adw::ActionRow::builder().use_markup(false).title(title).subtitle(subtitle).build();
+    let icon = gtk4::Image::new();
+    set_icon(&icon, level);
+    row.add_prefix(&icon);
+    row
+}
+
+/// A row for something that may come with a fix.
 struct CheckRow {
-    check:      &'static StatusCheck,
-    row:        adw::ActionRow,
-    icon:       gtk4::Image,
-    spinner:    adw::Spinner,
-    fix_btn:    gtk4::Button,
-    /// Bumped per run so a slow, superseded result can't overwrite a newer one.
-    generation: Rc<Cell<u32>>,
+    row:    adw::ActionRow,
+    icon:   gtk4::Image,
+    button: gtk4::Button,
+    fix:    Rc<Cell<Option<Fix>>>,
 }
 
 impl CheckRow {
-    /// Run the check on a worker thread — several spawn `systemctl` or
-    /// `gnome-extensions`, which would otherwise freeze the window.
-    fn run(&self) {
+    fn new(title: &str) -> Self {
+        let row = adw::ActionRow::builder().title(title).subtitle("Checking…").use_markup(false).build();
+        let icon = gtk4::Image::from_icon_name("content-loading-symbolic");
+        row.add_prefix(&icon);
+        let button = gtk4::Button::builder().valign(gtk4::Align::Center).visible(false).build();
+        row.add_suffix(&button);
+        Self { row, icon, button, fix: Rc::default() }
+    }
+
+    fn show(&self, f: &Finding) {
+        self.row.set_subtitle(&f.text);
+        set_icon(&self.icon, f.level);
+        self.fix.set(f.fix);
+        self.button.set_visible(f.fix.is_some());
+        self.button.set_label(f.fix.map_or("", |f| f.label));
+    }
+}
+
+impl StatusPage {
+    pub fn new(saver: &AutoSaver, toast: &adw::ToastOverlay, attention: impl Fn(bool) + 'static) -> Self {
+        let setup = adw::PreferencesGroup::builder().title("Setup").build();
+        let again = ui::icon_button("view-refresh-symbolic", "Check again");
+        setup.set_header_suffix(Some(&again));
+        let service = CheckRow::new("Background service");
+        let front_end = CheckRow::new(if ext_settings::is_gnome() { "GNOME extension" } else { "Overlay" });
+        let model = CheckRow::new("Offline model");
+        model.row.set_visible(false);
+        for c in [&service, &front_end, &model] {
+            setup.add(&c.row);
+        }
+
+        let connections = adw::PreferencesGroup::builder()
+            .title("Connections")
+            .description("Sends a small request to each provider in use")
+            .build();
+        let test = gtk4::Button::builder().label("Test").valign(gtk4::Align::Center).css_classes(["flat"]).build();
+        let testing = adw::Spinner::builder().visible(false).valign(gtk4::Align::Center).build();
+        let suffix = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        suffix.append(&testing);
+        suffix.append(&test);
+        connections.set_header_suffix(Some(&suffix));
+
+        let errors = adw::PreferencesGroup::builder().title("Last error").build();
+        let error = adw::ActionRow::builder().use_markup(false).subtitle_selectable(true).build();
+        errors.add(&error);
+
+        let page = adw::PreferencesPage::new();
+        page.add(&setup);
+        page.add(&connections);
+        page.add(&errors);
+
+        let this = Self(Rc::new(Inner {
+            page,
+            setup,
+            service,
+            front_end,
+            model,
+            problems: RefCell::default(),
+            connections,
+            results: RefCell::default(),
+            test,
+            testing,
+            tested: RefCell::default(),
+            error,
+            last_error: RefCell::default(),
+            state: Cell::default(),
+            saver: saver.clone(),
+            toast: toast.clone(),
+            attention: Box::new(attention),
+        }));
+        let i = &this.0;
+        this.show_results(vec![]);
+        this.show_error();
+        again.connect_clicked(this.weak(|p| {
+            p.check();
+            p.test_connections();
+        }));
+        i.test.connect_clicked(this.weak(|p| p.test_connections()));
+        for (row, is_service) in [(&i.service, true), (&i.front_end, false)] {
+            let fix = row.fix.clone();
+            row.button.connect_clicked(this.weak(move |p| {
+                if let Some(f) = fix.get() {
+                    p.apply_fix(f, is_service);
+                }
+            }));
+        }
+        let weak = Rc::downgrade(i);
+        saver.view(move |c| {
+            if let Some(i) = weak.upgrade() {
+                StatusPage(i).show_config(c);
+            }
+        });
+        glib::timeout_add_seconds_local(30, {
+            let weak = Rc::downgrade(i);
+            move || {
+                let Some(i) = weak.upgrade() else { return glib::ControlFlow::Break };
+                StatusPage(i).show_error();
+                glib::ControlFlow::Continue
+            }
+        });
+        this.check_front_end();
+        this
+    }
+
+    fn weak<A>(&self, f: impl Fn(&StatusPage) + 'static) -> impl Fn(&A) + 'static {
+        let weak = Rc::downgrade(&self.0);
+        move |_| {
+            if let Some(i) = weak.upgrade() {
+                f(&StatusPage(i));
+            }
+        }
+    }
+
+    pub fn widget(&self) -> &adw::PreferencesPage {
+        &self.0.page
+    }
+
+    /// The page came into view.
+    pub fn on_shown(&self) {
+        self.check();
+        // Real requests, so only when they could tell something new.
+        if self.0.tested.borrow().as_ref() != Some(&*self.0.saver.config()) {
+            self.test_connections();
+        }
+    }
+
+    pub fn on_update(&self, update: &Update) {
+        match update {
+            Update::Connected(state) => {
+                self.0.state.set(*state);
+                self.check_service();
+            }
+            Update::Disconnected => {
+                self.0.state.set(State::Idle);
+                self.show_service(&checks::daemon(None, OWN_VERSION));
+            }
+            Update::Session(_, Event::State { state }) => self.0.state.set(*state),
+            Update::Session(_, Event::Error { message }) => {
+                *self.0.last_error.borrow_mut() = Some((message.clone(), ui::now()));
+                self.show_error();
+            }
+            _ => {}
+        }
+    }
+
+    // ── Setup ────────────────────────────────────────────────────────────────
+
+    fn check(&self) {
+        self.check_service();
+        self.check_front_end();
+        self.show_config(&self.0.saver.config().clone());
+    }
+
+    fn check_service(&self) {
         let this = self.clone();
-        let gen = self.generation.get().wrapping_add(1);
-        self.generation.set(gen);
-        self.spinner.set_visible(true);
-        self.fix_btn.set_visible(false);
         glib::spawn_future_local(async move {
-            let run = this.check.run;
-            let result = gio::spawn_blocking(run)
+            // Asked first, because asking for the version would start it.
+            let version = if daemon::name_is_owned(transcriber_core::dbus::SERVICE_NAME).await {
+                Some(daemon::call(daemon::SHORT, |d| async move { d.version().await }).await)
+            } else {
+                None
+            };
+            this.show_service(&checks::daemon(version, OWN_VERSION));
+        });
+    }
+
+    fn show_service(&self, f: &Finding) {
+        self.0.service.show(f);
+        self.update_attention();
+    }
+
+    fn check_front_end(&self) {
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let finding = if ext_settings::is_gnome() {
+                gio::spawn_blocking(checks::look_for_extension).await.map(checks::extension)
+            } else {
+                // Its name on the bus counts however it was started.
+                let named = daemon::name_is_owned("org.transcriber.Overlay").await;
+                gio::spawn_blocking(move || {
+                    let running = named || checks::service_active("transcriber-overlay.service");
+                    checks::overlay(running, checks::overlay_installed())
+                })
                 .await
-                .unwrap_or_else(|_| Err("Check crashed".into()));
-            if this.generation.get() == gen {
-                this.apply(result);
+            };
+            if let Ok(f) = finding {
+                this.0.front_end.show(&f);
+                this.update_attention();
             }
         });
     }
 
-    fn apply(&self, result: CheckResult) {
-        self.spinner.set_visible(false);
-        match result {
-            Ok(()) => {
-                self.row.set_subtitle(self.check.ok_msg);
-                self.icon.set_icon_name(Some("object-select-symbolic"));
-                self.icon.remove_css_class("warning");
-                self.icon.add_css_class("success");
-                self.fix_btn.set_visible(false);
-            }
-            Err(msg) => {
-                self.row.set_subtitle(if msg.is_empty() { self.check.fail_msg } else { &msg });
-                self.icon.set_icon_name(Some("dialog-warning-symbolic"));
-                self.icon.remove_css_class("success");
-                self.icon.add_css_class("warning");
-                self.fix_btn.set_visible(self.check.fix.is_some());
-            }
+    fn show_config(&self, c: &Config) {
+        let i = &self.0;
+        let model = checks::offline_model(c);
+        i.model.row.set_visible(model.is_some());
+        if let Some(f) = &model {
+            i.model.show(f);
         }
-    }
-}
 
-pub struct StatusPage {
-    pub page:       adw::PreferencesPage,
-    /// Re-runs every check, connection tests included. Call when the page
-    /// is shown.
-    pub refresh:    Rc<dyn Fn()>,
-    pub last_error: Rc<LastError>,
-}
-
-pub fn build(toast: &adw::ToastOverlay, view_stack: &adw::ViewStack) -> StatusPage {
-    let page = adw::PreferencesPage::new();
-    let group = adw::PreferencesGroup::builder()
-        .title("Setup")
-        .description("Verifies installation and configuration")
-        .build();
-
-    let mut rows = Vec::new();
-    for check in active_checks() {
-        let row = adw::ActionRow::builder().title(check.title).build();
-
-        let icon = gtk4::Image::builder()
-            .pixel_size(16)
-            .valign(gtk4::Align::Center)
-            .icon_name("content-loading-symbolic")
-            .build();
-        row.add_prefix(&icon);
-
-        let spinner = adw::Spinner::builder()
-            .visible(false)
-            .valign(gtk4::Align::Center)
-            .build();
-        row.add_suffix(&spinner);
-
-        let fix_btn = gtk4::Button::builder()
-            .valign(gtk4::Align::Center)
-            .css_classes(vec!["suggested-action"])
-            .visible(false)
-            .build();
-        row.add_suffix(&fix_btn);
-
-        let cr = CheckRow {
-            check,
-            row: row.clone(),
-            icon,
-            spinner,
-            fix_btn: fix_btn.clone(),
-            generation: Rc::new(Cell::new(0)),
-        };
-        connect_fix(&cr, toast, view_stack);
-        group.add(&row);
-        rows.push(cr);
+        let mut rows = i.problems.borrow_mut();
+        for row in rows.drain(..) {
+            i.setup.remove(&row);
+        }
+        let problems = c.problems();
+        for p in &problems {
+            let row = finding_row(p, "", Level::Bad);
+            let button = gtk4::Button::builder()
+                .label("Set up")
+                .action_name("win.go-providers")
+                .valign(gtk4::Align::Center)
+                .build();
+            row.add_suffix(&button);
+            rows.push(row);
+        }
+        if problems.is_empty() {
+            rows.push(finding_row("Providers", "Everything in use is set up", Level::Good));
+        }
+        rows.iter().for_each(|r| i.setup.add(r));
+        drop(rows);
+        self.update_attention();
     }
 
-    let connections = Connections::new();
+    fn update_attention(&self) {
+        let i = &self.0;
+        let bad = |c: &CheckRow| c.row.is_visible() && c.icon.has_css_class("warning");
+        let config = !i.saver.config().problems().is_empty();
+        (i.attention)(config || bad(&i.service) || bad(&i.front_end) || bad(&i.model));
+    }
 
-    let activity_group = adw::PreferencesGroup::builder().title("Activity").build();
-    let last_error = LastError::new();
-    activity_group.add(&last_error.row);
-
-    let recheck_group = adw::PreferencesGroup::new();
-    let recheck = adw::ButtonRow::builder()
-        .title("Recheck All")
-        .start_icon_name("view-refresh-symbolic")
-        .build();
-
-    let run_checks = move || rows.iter().for_each(CheckRow::run);
-    // The local checks are cheap and run at startup too; the connection
-    // tests make real requests, so they wait for the page to be shown.
-    run_checks();
-    let refresh_all: Rc<dyn Fn()> = Rc::new({
-        let connections = Rc::clone(&connections);
-        let last_error = Rc::clone(&last_error);
-        move || {
-            run_checks();
-            connections.run();
-            last_error.update();
+    fn apply_fix(&self, fix: Fix, is_service: bool) {
+        if is_service && fix == checks::RESTART_DAEMON && self.0.state.get().is_busy() {
+            ui::toast(&self.0.toast, "Finish the recording first");
+            return;
         }
-    });
-    recheck.connect_activated({
-        let r = Rc::clone(&refresh_all);
-        move |_| r()
-    });
-    recheck_group.add(&recheck);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || checks::apply(fix)).await;
+            if let Ok(Err(e)) = result {
+                ui::toast(&this.0.toast, &e);
+            }
+            // Whatever the command claims, show how things are.
+            this.check_service();
+            this.check_front_end();
+        });
+    }
 
-    page.add(&group);
-    page.add(&connections.group);
-    page.add(&activity_group);
-    page.add(&recheck_group);
-    StatusPage { page, refresh: refresh_all, last_error }
-}
+    // ── Connections ──────────────────────────────────────────────────────────
 
-fn connect_fix(cr: &CheckRow, toast: &adw::ToastOverlay, view_stack: &adw::ViewStack) {
-    let Some(fix) = &cr.check.fix else { return };
-    match fix {
-        FixAction::RunCommand { btn_label, program, args } => {
-            cr.fix_btn.set_label(btn_label);
-            let (program, args) = (*program, *args);
-            let cr2 = cr.clone();
-            let toast = toast.clone();
-            cr.fix_btn.connect_clicked(move |_| {
-                cr2.fix_btn.set_visible(false);
-                cr2.spinner.set_visible(true);
-                let cr = cr2.clone();
-                let toast = toast.clone();
-                glib::spawn_future_local(async move {
-                    let out = gio::spawn_blocking(move || {
-                        std::process::Command::new(program).args(args).output()
-                    })
-                    .await;
-                    match out {
-                        Ok(Ok(o)) if o.status.success() => {}
-                        Ok(Ok(o)) => {
-                            let code = o.status.code().unwrap_or(-1);
-                            ui::toast(&toast, &format!("Command failed (exit {code})"));
-                        }
-                        Ok(Err(e)) => ui::toast(&toast, &format!("Couldn't run {program}: {e}")),
-                        Err(_) => ui::toast(&toast, &format!("Couldn't run {program}")),
-                    }
-                    // Re-check either way: the row should show the real state,
-                    // not assume the command's outcome.
-                    cr.run();
-                });
-            });
+    pub fn test_connections(&self) {
+        let i = &self.0;
+        // Each run asks every provider, so never two at once.
+        if i.testing.is_visible() {
+            return;
         }
-        FixAction::CopyText { btn_label, text } => {
-            cr.fix_btn.set_label(btn_label);
-            cr.fix_btn.set_tooltip_text(Some(&format!("Copy: {text}")));
-            let text = *text;
-            let toast = toast.clone();
-            cr.fix_btn.connect_clicked(move |_| ui::copy_to_clipboard(&toast, text));
+        i.testing.set_visible(true);
+        i.test.set_sensitive(false);
+        // What is being edited should be what is tested.
+        i.saver.save();
+        *i.tested.borrow_mut() = Some(i.saver.config().clone());
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let reply = daemon::call(daemon::TEST, |d| async move {
+                d.reload_config().await?;
+                d.test_connections().await
+            })
+            .await;
+            let i = &this.0;
+            i.testing.set_visible(false);
+            i.test.set_sensitive(true);
+            if reply.is_err() {
+                *i.tested.borrow_mut() = None;
+            }
+            this.show_results(connections::outcomes(reply));
+        });
+    }
+
+    fn show_results(&self, outcomes: Vec<connections::Outcome>) {
+        let i = &self.0;
+        let mut rows = i.results.borrow_mut();
+        for row in rows.drain(..) {
+            i.connections.remove(&row);
         }
-        FixAction::GoToSettings => {
-            cr.fix_btn.set_label("Go to Settings");
-            let vs = view_stack.clone();
-            cr.fix_btn.connect_clicked(move |_| vs.set_visible_child_name("settings"));
+        for o in &outcomes {
+            rows.push(finding_row(&o.name, &o.detail, if o.ok { Level::Good } else { Level::Bad }));
+        }
+        if outcomes.is_empty() {
+            rows.push(adw::ActionRow::builder().title("Not tested yet").build());
+        }
+        rows.iter().for_each(|r| i.connections.add(r));
+    }
+
+    // ── Last error ───────────────────────────────────────────────────────────
+
+    fn show_error(&self) {
+        let row = &self.0.error;
+        match &*self.0.last_error.borrow() {
+            None => {
+                row.set_title("None since this window opened");
+                row.set_subtitle("Earlier ones are in the history");
+            }
+            Some((message, at)) => {
+                row.set_title(&format::age(*at, ui::now()));
+                row.set_subtitle(message);
+            }
         }
     }
 }

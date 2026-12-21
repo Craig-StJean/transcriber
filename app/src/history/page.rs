@@ -1,15 +1,21 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use gtk4::{gio, glib};
 use libadwaita as adw;
 use adw::prelude::*;
 
-use super::db::{self, HistoryDb};
-use super::row::{self, RowCtx, RowHandle};
+use super::entry::{self, Entry};
+use super::row::{Row, RowCtx};
+use crate::daemon::{self, CallError};
 use crate::saver::AutoSaver;
-use crate::{daemon, ui};
+use crate::ui;
+
+const PAGE:   u32 = 50;
+/// Around the list.
+const MARGIN: i32 = 18;
 
 #[derive(Clone)]
 pub struct HistoryPage {
@@ -17,64 +23,78 @@ pub struct HistoryPage {
 }
 
 struct Inner {
-    widget:        gtk4::Box,
-    search_bar:    gtk4::SearchBar,
-    search_entry:  gtk4::SearchEntry,
-    search_toggle: gtk4::ToggleButton,
-    clear_btn:     gtk4::Button,
-    stack:         gtk4::Stack,
-    empty:         adw::StatusPage,
-    list_box:      gtk4::ListBox,
-    /// Same order as `list_box`'s children: newest first.
-    rows:          RefCell<Vec<RowHandle>>,
-    /// Deleted in the UI, awaiting the undo toast's timeout before the
-    /// daemon is told. Hidden rather than removed so Undo is instant.
-    pending:       RefCell<HashSet<i64>>,
-    db:            RefCell<HistoryDb>,
-    /// Search text as typed; empty means the normal, most-recent list.
-    query:         RefCell<String>,
-    /// The query the current rows were loaded for. Differs from `query`
-    /// while a search is in flight.
-    shown_query:   RefCell<String>,
-    /// Bumped per load so a slow search can't overwrite a newer result.
-    load_gen:      Cell<u32>,
-    /// Whether the unfiltered list had anything in it, for Clear All while
-    /// only search results are shown.
-    has_history:   Cell<bool>,
-    toast:         adw::ToastOverlay,
-    saver:         AutoSaver,
-    hotkey:        Option<String>,
-    ctx:           RowCtx,
+    widget:      gtk4::Box,
+    search_bar:  gtk4::SearchBar,
+    search:      gtk4::SearchEntry,
+    stack:       gtk4::Stack,
+    empty:       adw::StatusPage,
+    turn_on:     gtk4::Button,
+    absent:      adw::StatusPage,
+    scrolled:    gtk4::ScrolledWindow,
+    list:        gtk4::ListBox,
+    /// In the order of the list, newest first.
+    rows:        RefCell<Vec<Row>>,
+    older:       gtk4::Button,
+    clear:       gio::SimpleAction,
+    /// Deleted here, but the daemon is told only when the undo toast has gone.
+    /// Hidden rather than removed, so that Undo is instant.
+    pending:     RefCell<HashSet<i64>>,
+    /// Search text; empty for everything.
+    query:       RefCell<String>,
+    /// The query the rows on show belong to.
+    shown_query: RefCell<String>,
+    /// Counts loads, so that a slow reply can't replace a newer one.
+    load:        Cell<u32>,
+    reload_due:  Cell<bool>,
+    /// There are entries older than the last row.
+    more:        Cell<bool>,
+    fetching:    Cell<bool>,
+    has_history: Cell<bool>,
+    hotkey:      Option<String>,
+    ctx:         RowCtx,
+}
+
+/// The newest entries matching `query` before `before`, at least `want` if
+/// there are that many, and whether there are more.
+async fn fetch(query: &str, want: usize, mut before: i64) -> Result<(Vec<Entry>, bool), CallError> {
+    let mut out: Vec<Entry> = Vec::new();
+    loop {
+        let q = query.to_string();
+        let json = daemon::call(daemon::SHORT, move |d| async move { d.query_history(&q, PAGE, before).await }).await?;
+        let page = entry::parse(&json).map_err(CallError::Failed)?;
+        let full = page.len() >= PAGE as usize;
+        let Some(last) = page.last().map(|e| e.id) else { return Ok((out, false)) };
+        out.extend(page);
+        if !full || out.len() >= want {
+            return Ok((out, full));
+        }
+        before = last;
+    }
 }
 
 impl HistoryPage {
     pub fn new(toast: &adw::ToastOverlay, saver: &AutoSaver, hotkey: Option<String>) -> Self {
         let inner = Rc::new_cyclic(|weak: &Weak<Inner>| {
-            let ctx = RowCtx {
-                toast: toast.clone(),
-                on_delete: Rc::new({
-                    let weak = weak.clone();
-                    move |id| {
-                        if let Some(inner) = weak.upgrade() {
-                            HistoryPage { inner }.delete(id);
-                        }
+            let on_page = |f: fn(&HistoryPage, i64)| {
+                let weak = weak.clone();
+                move |id| {
+                    if let Some(inner) = weak.upgrade() {
+                        f(&HistoryPage { inner }, id);
                     }
-                }),
-                refresh: Rc::new({
-                    let weak = weak.clone();
-                    move || {
-                        if let Some(inner) = weak.upgrade() {
-                            HistoryPage { inner }.refresh();
-                        }
-                    }
-                }),
+                }
             };
-            build_inner(toast, saver, hotkey, ctx)
+            let refresh = on_page(|p, _| p.reload_soon());
+            let ctx = RowCtx {
+                toast:     toast.clone(),
+                saver:     saver.clone(),
+                on_delete: Rc::new(on_page(HistoryPage::delete)),
+                refresh:   Rc::new(move || refresh(0)),
+            };
+            build(hotkey, ctx)
         });
-        let page = HistoryPage { inner };
+        let page = Self { inner };
         page.wire();
-        page.inner.db.borrow_mut().changed(); // baseline for the poll
-        page.refresh();
+        page.reload();
         page
     }
 
@@ -82,404 +102,484 @@ impl HistoryPage {
         &self.inner.widget
     }
 
-    /// Search toggle and Clear All, for the header bar.
-    pub fn header_buttons(&self) -> (gtk4::ToggleButton, gtk4::Button) {
-        (self.inner.search_toggle.clone(), self.inner.clear_btn.clone())
+    /// Search toggle and menu, for the header bar.
+    pub fn header_widgets(&self) -> gtk4::Box {
+        let toggle = gtk4::ToggleButton::builder().icon_name("edit-find-symbolic").tooltip_text("Search").build();
+        toggle.update_property(&[gtk4::accessible::Property::Label("Search")]);
+        toggle.bind_property("active", &self.inner.search_bar, "search-mode-enabled").bidirectional().sync_create().build();
+        let menu = gio::Menu::new();
+        menu.append(Some("History settings"), Some("win.go-recording"));
+        let danger = gio::Menu::new();
+        danger.append(Some("Clear history…"), Some("win.clear-history"));
+        menu.append_section(None, &danger);
+        let button = gtk4::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .menu_model(&menu)
+            .tooltip_text("History menu")
+            .build();
+        button.update_property(&[gtk4::accessible::Property::Label("History menu")]);
+        let both = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        both.append(&toggle);
+        both.append(&button);
+        both
+    }
+
+    /// The window action behind "Clear history…".
+    pub fn clear_action(&self) -> &gio::SimpleAction {
+        &self.inner.clear
     }
 
     pub fn start_search(&self) {
         self.inner.search_bar.set_search_mode(true);
-        self.inner.search_entry.grab_focus();
+        self.inner.search.grab_focus();
+    }
+
+    fn weak<A>(&self, f: impl Fn(&HistoryPage) + 'static) -> impl Fn(&A) + 'static {
+        let weak = Rc::downgrade(&self.inner);
+        move |_| {
+            if let Some(inner) = weak.upgrade() {
+                f(&HistoryPage { inner });
+            }
+        }
     }
 
     fn wire(&self) {
         let i = &self.inner;
-
-        i.search_toggle
-            .bind_property("active", &i.search_bar, "search-mode-enabled")
-            .bidirectional()
-            .sync_create()
-            .build();
         i.search_bar.connect_search_mode_enabled_notify({
-            let entry = i.search_entry.clone();
+            let entry = i.search.clone();
             move |bar| {
                 if !bar.is_search_mode() {
                     entry.set_text("");
                 }
             }
         });
-        i.search_entry.connect_search_changed({
-            let weak = Rc::downgrade(i);
-            // Already debounced by the entry's `search-delay`, except that
-            // clearing it fires at once — which is what restoring the normal
-            // list wants.
-            move |e| {
-                let Some(inner) = weak.upgrade() else { return };
-                let query = e.text().trim().to_string();
-                if *inner.query.borrow() == query {
-                    return;
+        // Waits for a pause in typing by itself, except when cleared.
+        i.search.connect_search_changed(self.weak(|p| {
+            let query = p.inner.search.text().trim().to_string();
+            if *p.inner.query.borrow() != query {
+                *p.inner.query.borrow_mut() = query;
+                p.reload();
+            }
+        }));
+        i.older.connect_clicked(self.weak(|p| p.load_older()));
+        i.scrolled.connect_edge_reached({
+            let older = self.weak(|p| p.load_older());
+            move |_, edge| {
+                if edge == gtk4::PositionType::Bottom {
+                    older(&());
                 }
-                *inner.query.borrow_mut() = query;
-                HistoryPage { inner }.refresh();
             }
         });
-
-        i.clear_btn.connect_clicked({
+        i.clear.connect_activate({
+            let clear = self.weak(|p| p.confirm_clear());
+            move |_, _| clear(&())
+        });
+        i.turn_on.connect_clicked({
+            let saver = i.ctx.saver.clone();
+            move |_| saver.update(|c| c.history.enabled = true)
+        });
+        // The empty page says whether history is on.
+        i.ctx.saver.view({
             let weak = Rc::downgrade(i);
-            move |btn| {
+            move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    HistoryPage { inner }.confirm_clear(btn);
+                    HistoryPage { inner }.update_empty();
                 }
             }
         });
-
-        // Picks up new transcriptions, retries finishing, and the daemon's
-        // retention pruning. Cheap: one PRAGMA per tick, and a reload only
-        // when something actually committed.
-        glib::timeout_add_seconds_local(2, {
-            let weak = Rc::downgrade(i);
-            move || {
-                let Some(inner) = weak.upgrade() else { return glib::ControlFlow::Break };
-                let changed = inner.db.borrow_mut().changed();
-                if changed {
-                    HistoryPage { inner }.refresh();
-                }
-                glib::ControlFlow::Continue
-            }
-        });
-
         // Keep "5 min ago" honest.
         glib::timeout_add_seconds_local(30, {
             let weak = Rc::downgrade(i);
             move || {
                 let Some(inner) = weak.upgrade() else { return glib::ControlFlow::Break };
-                inner.rows.borrow().iter().for_each(RowHandle::refresh_subtitle);
+                inner.rows.borrow().iter().for_each(Row::refresh_age);
                 glib::ControlFlow::Continue
             }
         });
     }
 
-    /// Re-read the database: the most recent entries, or — while searching —
-    /// every match in the whole table, which is queried on a worker thread
-    /// since it scans rather than reading the newest few hundred rows.
-    pub fn refresh(&self) {
+    // ── Loading ──────────────────────────────────────────────────────────────
+
+    /// `reload`, once for a burst of changes.
+    pub fn reload_soon(&self) {
+        if self.inner.reload_due.replace(true) {
+            return;
+        }
+        let reload = self.weak(|p| {
+            p.inner.reload_due.set(false);
+            p.reload();
+        });
+        glib::timeout_add_local_once(Duration::from_millis(100), move || reload(&()));
+    }
+
+    /// Fetch as many entries as are on show, or the first page of a new
+    /// search.
+    pub fn reload(&self) {
         let i = &self.inner;
-        let gen = i.load_gen.get().wrapping_add(1);
-        i.load_gen.set(gen);
+        let load = i.load.get().wrapping_add(1);
+        i.load.set(load);
         let query = i.query.borrow().clone();
-        if query.is_empty() {
-            let entries = i.db.borrow_mut().load();
-            self.apply(entries, query);
-            return;
-        }
-        let weak = Rc::downgrade(&self.inner);
+        let want = if query == *i.shown_query.borrow() { i.rows.borrow().len() } else { 0 };
+        let weak = Rc::downgrade(i);
         glib::spawn_future_local(async move {
-            let q = query.clone();
-            let Ok(entries) = gio::spawn_blocking(move || db::search(&q)).await else { return };
-            let Some(inner) = weak.upgrade() else { return };
-            if inner.load_gen.get() == gen {
-                HistoryPage { inner }.apply(entries, query);
+            let result = fetch(&query, want, 0).await;
+            let Some(inner) = weak.upgrade().filter(|i| i.load.get() == load) else { return };
+            let page = HistoryPage { inner };
+            match result {
+                Ok((entries, more)) => {
+                    let same_list = *page.inner.shown_query.borrow() == query;
+                    *page.inner.shown_query.borrow_mut() = query;
+                    page.inner.more.set(more);
+                    page.apply(entries, same_list);
+                }
+                Err(e) => page.show_unavailable(&e),
             }
         });
     }
 
-    /// Bring the list in line with `entries`, touching only rows that are
-    /// new or whose content changed. Rebuilding everything would stop any
-    /// playing recording and reset every polished/original toggle each time a
-    /// transcription landed.
-    fn apply(&self, entries: Vec<db::HistoryEntry>, query: String) {
+    fn load_older(&self) {
         let i = &self.inner;
-        *i.shown_query.borrow_mut() = query;
-        let by_id: HashMap<i64, &db::HistoryEntry> = entries.iter().map(|e| (e.id, e)).collect();
-
-        let mut rows = i.rows.borrow_mut();
-        rows.retain(|h| {
-            let keep = by_id.get(&h.entry.id).is_some_and(|e| **e == h.entry);
-            if !keep {
-                i.list_box.remove(&h.row);
-            }
-            keep
-        });
-
-        // Kept rows are already in descending-id order, so walking the fresh
-        // list and inserting whatever isn't next in line restores the order.
-        let mut kept = std::mem::take(&mut *rows).into_iter().peekable();
-        let mut fresh = Vec::new();
-        for (pos, entry) in entries.into_iter().enumerate() {
-            if kept.peek().is_some_and(|h| h.entry.id == entry.id) {
-                rows.push(kept.next().unwrap());
-                continue;
-            }
-            if let Some(wav) = entry.wav_path.clone() {
-                fresh.push((entry.id, wav));
-            }
-            let handle = row::build(entry, &i.ctx);
-            i.list_box.insert(&handle.row, pos as i32);
-            rows.push(handle);
-        }
-        drop(rows);
-
-        self.load_durations(fresh);
-        self.update_visibility();
-    }
-
-    /// Read WAV headers on a worker thread; with hundreds of entries doing it
-    /// inline stalled the first paint of the page.
-    fn load_durations(&self, wavs: Vec<(i64, String)>) {
-        if wavs.is_empty() {
+        let Some(before) = i.rows.borrow().last().map(Row::id) else { return };
+        if !i.more.get() || i.fetching.replace(true) {
             return;
         }
-        let weak = Rc::downgrade(&self.inner);
+        i.older.set_sensitive(false);
+        let load = i.load.get();
+        let query = i.shown_query.borrow().clone();
+        let weak = Rc::downgrade(i);
         glib::spawn_future_local(async move {
-            let Ok(durations) = gio::spawn_blocking(move || {
-                wavs.into_iter()
-                    .filter_map(|(id, wav)| db::wav_duration_secs(&wav).map(|d| (id, d)))
-                    .collect::<HashMap<_, _>>()
-            })
-            .await
-            else {
-                return;
-            };
+            let result = fetch(&query, 1, before).await;
             let Some(inner) = weak.upgrade() else { return };
-            for h in inner.rows.borrow().iter() {
-                if let Some(d) = durations.get(&h.entry.id) {
-                    *h.duration.borrow_mut() = format!(" \u{00B7} {}", row::format_duration(*d));
-                    h.refresh_subtitle();
+            inner.fetching.set(false);
+            inner.older.set_sensitive(true);
+            // The list was reloaded meanwhile; scrolling on asks again.
+            if inner.load.get() != load {
+                return;
+            }
+            match result {
+                Ok((entries, more)) => {
+                    inner.more.set(more);
+                    for e in entries {
+                        let row = Row::new(e, &inner.ctx);
+                        inner.list.append(row.widget());
+                        inner.rows.borrow_mut().push(row);
+                    }
+                    HistoryPage { inner }.update_visibility();
+                }
+                Err(e) => ui::toast(&inner.ctx.toast, &format!("Couldn't load older entries: {e}")),
+            }
+        });
+    }
+
+    /// Bring the list in line with `entries`, keeping the rows that stay: one
+    /// may be unfolded, playing, or have a correction half typed.
+    fn apply(&self, entries: Vec<Entry>, keep_place: bool) {
+        let i = &self.inner;
+        let anchor = keep_place.then(|| self.anchor()).flatten();
+
+        // Correcting the very word that was searched for takes the entry out
+        // of the results. It stays while it is unfolded.
+        let searching = keep_place && !i.shown_query.borrow().is_empty();
+        let ids: HashSet<i64> = entries.iter().map(|e| e.id).collect();
+        let mut old: HashMap<i64, Row> = HashMap::new();
+        let mut entries = entries;
+        for row in i.rows.borrow_mut().drain(..) {
+            if !ids.contains(&row.id()) && searching && row.widget().is_expanded() {
+                let at = entries.partition_point(|e| e.id > row.id());
+                entries.insert(at, row.entry());
+                old.insert(row.id(), row);
+            } else if ids.contains(&row.id()) {
+                old.insert(row.id(), row);
+            } else {
+                i.list.remove(row.widget());
+            }
+        }
+        // Ids are never reused and both lists are newest first, so the rows
+        // that stay are in the right order already.
+        let mut rows = Vec::with_capacity(entries.len());
+        for (at, e) in entries.into_iter().enumerate() {
+            rows.push(match old.remove(&e.id) {
+                Some(row) => {
+                    row.set_entry(e);
+                    row
+                }
+                None => {
+                    let row = Row::new(e, &i.ctx);
+                    i.list.insert(row.widget(), at as i32);
+                    row
+                }
+            });
+        }
+        *i.rows.borrow_mut() = rows;
+        self.update_visibility();
+        match anchor {
+            Some(anchor)        => self.restore(anchor),
+            None if !keep_place => i.scrolled.vadjustment().set_value(0.0),
+            None                => {}
+        }
+    }
+
+    /// The first row in view and how far its top is from the top of the view.
+    /// `None` at the very top, where new entries should simply appear.
+    fn anchor(&self) -> Option<(i64, f64)> {
+        let i = &self.inner;
+        let scroll = i.scrolled.vadjustment().value();
+        if scroll <= 0.0 {
+            return None;
+        }
+        i.rows.borrow().iter().find_map(|r| {
+            let b = r.widget().compute_bounds(&i.scrolled).filter(|_| r.widget().is_visible())?;
+            (b.y() + b.height() > 0.0).then(|| (r.id(), b.y() as f64))
+        })
+    }
+
+    /// Scroll so that the anchor is where it was. The new positions are worked
+    /// out from the rows' heights, as the list is only laid out later; waiting
+    /// for that would show it jumping.
+    fn restore(&self, (id, offset): (i64, f64)) {
+        let i = &self.inner;
+        let width = i.list.width();
+        let mut top = MARGIN as f64;
+        for r in i.rows.borrow().iter() {
+            if r.id() == id {
+                break;
+            }
+            if r.widget().is_visible() {
+                top += r.widget().measure(gtk4::Orientation::Vertical, width).1 as f64;
+            }
+        }
+        let target = top - offset;
+        let adjustment = i.scrolled.vadjustment();
+        adjustment.set_value(target);
+        if (adjustment.value() - target).abs() < 1.0 {
+            return;
+        }
+        // Out of reach until the list has grown.
+        let id = Rc::new(Cell::new(None));
+        id.set(Some(adjustment.connect_changed({
+            let id = id.clone();
+            move |a| {
+                if let Some(id) = id.take() {
+                    a.disconnect(id);
+                    a.set_value(target);
                 }
             }
-        });
+        })));
+    }
+
+    fn show_unavailable(&self, e: &CallError) {
+        let i = &self.inner;
+        // Rows that are there are worth more than a page saying they can't be
+        // refreshed.
+        if !i.rows.borrow().is_empty() && *i.shown_query.borrow() == *i.query.borrow() {
+            return;
+        }
+        i.absent.set_description(Some(&glib::markup_escape_text(&format!("{}.", crate::format::sentence(&e.to_string())))));
+        i.stack.set_visible_child_name("absent");
     }
 
     fn update_visibility(&self) {
         let i = &self.inner;
         let pending = i.pending.borrow();
-        let mut any_visible = false;
-        for h in i.rows.borrow().iter() {
-            let visible = !pending.contains(&h.entry.id);
-            h.row.set_visible(visible);
-            any_visible |= visible;
+        let mut any = false;
+        for r in i.rows.borrow().iter() {
+            let visible = !pending.contains(&r.id());
+            r.widget().set_visible(visible);
+            any |= visible;
         }
-
         let searching = !i.shown_query.borrow().is_empty();
         if !searching {
-            i.has_history.set(any_visible);
+            i.has_history.set(any);
         }
-        i.clear_btn.set_sensitive(i.has_history.get());
-        let page = if any_visible {
-            "list"
-        } else if searching {
-            "no-results"
-        } else {
-            self.update_empty_state();
-            "empty"
-        };
-        i.stack.set_visible_child_name(page);
+        i.clear.set_enabled(i.has_history.get());
+        i.older.set_visible(i.more.get());
+        self.update_empty();
+        i.stack.set_visible_child_name(match (any, searching) {
+            (true, _)      => "list",
+            (false, true)  => "no-results",
+            (false, false) => "empty",
+        });
     }
 
-    fn update_empty_state(&self) {
+    fn update_empty(&self) {
         let i = &self.inner;
-        if !i.saver.config().save_history {
-            i.empty.set_title("History Is Off");
-            i.empty.set_description(Some(
-                "Turn on “Save transcription history” in Settings to keep transcriptions here",
-            ));
+        let on = i.ctx.saver.config().history.enabled;
+        i.turn_on.set_visible(!on);
+        if !on {
+            i.empty.set_title("History is off");
+            i.empty.set_description(Some("Transcripts aren't kept once they are delivered."));
             return;
         }
-        i.empty.set_title("No Transcriptions Yet");
+        i.empty.set_title("Nothing here yet");
         let how = match &i.hotkey {
-            Some(k) => format!("Press {k} to start recording"),
-            None => "Press your recording shortcut to start".to_string(),
+            Some(k) => format!("Press {k}, speak, and press it again."),
+            None    => "Press your recording shortcut, speak, and press it again.".into(),
         };
-        i.empty.set_description(Some(&format!("{how}. Transcriptions will appear here.")));
+        i.empty.set_description(Some(&glib::markup_escape_text(&how)));
     }
 
-    /// Called when the History tab is shown: the save-history switch may
-    /// have changed since, which the empty state describes.
-    pub fn on_shown(&self) {
-        self.update_visibility();
-    }
+    // ── Deleting ─────────────────────────────────────────────────────────────
 
     fn delete(&self, id: i64) {
         self.inner.pending.borrow_mut().insert(id);
         self.update_visibility();
-
-        let weak = Rc::downgrade(&self.inner);
-        let weak2 = weak.clone();
-        ui::undo_toast(
-            &self.inner.toast,
-            "Transcription deleted",
-            move || {
-                let Some(inner) = weak.upgrade() else { return };
-                inner.pending.borrow_mut().remove(&id);
-                HistoryPage { inner }.update_visibility();
-            },
-            move || {
-                let Some(inner) = weak2.upgrade() else { return };
-                // Gone from `pending` means it was already sent at shutdown
-                // or swept up by Clear All.
-                if !inner.pending.borrow().contains(&id) {
-                    return;
-                }
-                HistoryPage { inner }.commit_delete(id);
-            },
-        );
+        let undo = self.weak(move |p| {
+            p.inner.pending.borrow_mut().remove(&id);
+            p.update_visibility();
+        });
+        let commit = self.weak(move |p| {
+            // Not pending any more: sent when the window closed, or cleared
+            // with the rest.
+            if p.inner.pending.borrow().contains(&id) {
+                p.commit_delete(id);
+            }
+        });
+        ui::undo_toast(&self.inner.ctx.toast, "Entry deleted", move || undo(&()), move || commit(&()));
     }
 
     fn commit_delete(&self, id: i64) {
         let weak = Rc::downgrade(&self.inner);
         glib::spawn_future_local(async move {
-            let result = daemon::call(
-                "DeleteHistoryEntry",
-                Some((id,).to_variant()),
-                daemon::SHORT_TIMEOUT_MS,
-            )
-            .await;
+            let result = daemon::call(daemon::SHORT, move |d| async move { d.delete_history_entry(id).await }).await;
             let Some(inner) = weak.upgrade() else { return };
-            let page = HistoryPage { inner };
-            // Done either way: on success the row is dropped here rather than
-            // left for the next load, which a search result list might never
-            // include again.
-            page.inner.pending.borrow_mut().remove(&id);
             match result {
-                Ok(_) => page.inner.rows.borrow_mut().retain(|h| {
-                    let keep = h.entry.id != id;
+                Ok(()) => inner.rows.borrow_mut().retain(|r| {
+                    let keep = r.id() != id;
                     if !keep {
-                        page.inner.list_box.remove(&h.row);
+                        inner.list.remove(r.widget());
                     }
                     keep
                 }),
-                Err(e) => {
-                    ui::toast(&page.inner.toast, &format!("Couldn't delete: {}", daemon::error_message(&e)));
-                }
+                Err(e) => ui::toast(&inner.ctx.toast, &format!("Couldn't delete the entry: {e}")),
             }
-            page.refresh();
+            inner.pending.borrow_mut().remove(&id);
+            HistoryPage { inner }.update_visibility();
         });
     }
 
-    /// Send any deletes still waiting on their undo toast. The toast's
-    /// dismissal isn't guaranteed to run once the app is quitting, and a
-    /// delete the user saw happen must not quietly come back next launch.
+    /// Send deletions still waiting for their undo toast. Called on the way
+    /// out: an entry seen to go must not be back next time.
     pub fn commit_pending_now(&self) {
         let ids: Vec<i64> = self.inner.pending.borrow_mut().drain().collect();
-        for id in ids {
-            daemon::send_no_reply("DeleteHistoryEntry", Some((id,).to_variant()));
+        if ids.is_empty() {
+            return;
         }
+        let _ = daemon::call_now(|d| async move {
+            for id in ids {
+                d.delete_history_entry(id).await?;
+            }
+            Ok(())
+        });
     }
 
-    fn confirm_clear(&self, parent: &impl IsA<gtk4::Widget>) {
-        let dialog = adw::AlertDialog::builder()
-            .heading("Clear All History?")
-            .body("This will permanently delete all transcriptions and saved recordings.")
-            .build();
-        dialog.add_response("cancel", "Cancel");
-        dialog.add_response("clear", "Clear All");
-        dialog.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
-        let weak = Rc::downgrade(&self.inner);
-        dialog.connect_response(Some("clear"), move |_, _| {
-            let weak = weak.clone();
+    fn confirm_clear(&self) {
+        let clear = self.weak(|p| {
+            // Covered by the clear; their toasts must not delete them again.
+            p.inner.pending.borrow_mut().clear();
+            let weak = Rc::downgrade(&p.inner);
             glib::spawn_future_local(async move {
-                if let Some(inner) = weak.upgrade() {
-                    // Covered by the clear; their toasts must not send a
-                    // second, failing delete.
-                    inner.pending.borrow_mut().clear();
-                }
-                let result = daemon::call("ClearHistory", None, daemon::SHORT_TIMEOUT_MS).await;
+                let result = daemon::call(daemon::SHORT, |d| async move { d.clear_history().await }).await;
                 let Some(inner) = weak.upgrade() else { return };
                 if let Err(e) = result {
-                    ui::toast(&inner.toast, &format!("Couldn't clear history: {}", daemon::error_message(&e)));
+                    ui::toast(&inner.ctx.toast, &format!("Couldn't clear the history: {e}"));
                 }
-                HistoryPage { inner }.refresh();
+                HistoryPage { inner }.reload();
             });
         });
-        dialog.present(Some(parent));
+        ui::confirm(
+            &self.inner.widget,
+            "Clear history?",
+            "All transcripts and recordings are deleted for good.",
+            "Clear",
+            move || clear(&()),
+        );
     }
 }
 
-fn build_inner(
-    toast: &adw::ToastOverlay,
-    saver: &AutoSaver,
-    hotkey: Option<String>,
-    ctx: RowCtx,
-) -> Inner {
-    let stack = gtk4::Stack::new();
+fn status_page(icon: &str, title: &str, description: &str) -> adw::StatusPage {
+    adw::StatusPage::builder().icon_name(icon).title(title).description(description).vexpand(true).build()
+}
 
-    let empty = adw::StatusPage::builder()
-        .icon_name("document-open-recent-symbolic")
-        .title("No Transcriptions Yet")
-        .vexpand(true)
-        .build();
+fn build(hotkey: Option<String>, ctx: RowCtx) -> Inner {
+    let stack = gtk4::Stack::new();
+    let spinner = adw::Spinner::builder().width_request(32).height_request(32).halign(gtk4::Align::Center).build();
+    stack.add_named(&spinner, Some("loading"));
+
+    let pill = |label: &str| {
+        gtk4::Button::builder().label(label).halign(gtk4::Align::Center).css_classes(["pill"]).build()
+    };
+    let empty = status_page("document-open-recent-symbolic", "Nothing here yet", "");
+    let turn_on = pill("Keep history");
+    empty.set_child(Some(&turn_on));
     stack.add_named(&empty, Some("empty"));
 
-    let no_results = adw::StatusPage::builder()
-        .icon_name("edit-find-symbolic")
-        .title("No Results Found")
-        .description("Try a different search")
-        .vexpand(true)
-        .build();
-    stack.add_named(&no_results, Some("no-results"));
+    let nothing = status_page("edit-find-symbolic", "No results", "Try another word");
+    stack.add_named(&nothing, Some("no-results"));
 
-    let list_box = gtk4::ListBox::builder()
+    let absent = status_page("network-offline-symbolic", "History isn't available", "");
+    let status = pill("Open status");
+    status.set_action_name(Some("win.go-status"));
+    absent.set_child(Some(&status));
+    stack.add_named(&absent, Some("absent"));
+
+    let list = gtk4::ListBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
-        .css_classes(vec!["boxed-list"])
+        .css_classes(["boxed-list"])
         .valign(gtk4::Align::Start)
-        .margin_top(12)
-        .margin_bottom(12)
+        .build();
+    let older = pill("Show older");
+    let column = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(18)
+        .margin_top(MARGIN)
+        .margin_bottom(MARGIN)
         .margin_start(12)
         .margin_end(12)
         .build();
-    // Deliberately unclamped: history rows use the full window width.
+    column.append(&list);
+    column.append(&older);
+    let clamp = adw::Clamp::builder().maximum_size(860).child(&column).build();
     let scrolled = gtk4::ScrolledWindow::builder()
         .vexpand(true)
         .hscrollbar_policy(gtk4::PolicyType::Never)
-        .child(&list_box)
+        .child(&clamp)
         .build();
     stack.add_named(&scrolled, Some("list"));
 
-    let search_entry = gtk4::SearchEntry::builder()
-        .placeholder_text("Search transcriptions")
-        .hexpand(true)
-        .build();
-    // The debounce for searching the database; GTK's default is 150 ms.
-    search_entry.set_property("search-delay", 200u32);
-    let search_clamp = adw::Clamp::builder().maximum_size(400).child(&search_entry).build();
+    let search = gtk4::SearchEntry::builder().placeholder_text("Search transcripts").hexpand(true).search_delay(200).build();
+    let search_clamp = adw::Clamp::builder().maximum_size(400).child(&search).build();
     let search_bar = gtk4::SearchBar::builder().child(&search_clamp).build();
-    search_bar.connect_entry(&search_entry);
+    search_bar.connect_entry(&search);
 
     let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     widget.append(&search_bar);
     widget.append(&stack);
-    // Type-to-search anywhere on the page.
+    // Typing anywhere on the page searches, unless a text field wants the key.
     search_bar.set_key_capture_widget(Some(&widget));
 
-    let search_toggle = gtk4::ToggleButton::builder()
-        .icon_name("edit-find-symbolic")
-        .tooltip_text("Search History")
-        .build();
-    let clear_btn = gtk4::Button::builder()
-        .icon_name("user-trash-symbolic")
-        .tooltip_text("Clear All History")
-        .build();
-
+    let clear = gio::SimpleAction::new("clear-history", None);
+    clear.set_enabled(false);
     Inner {
         widget,
         search_bar,
-        search_entry,
-        search_toggle,
-        clear_btn,
+        search,
         stack,
         empty,
-        list_box,
-        rows: RefCell::new(Vec::new()),
-        pending: RefCell::new(HashSet::new()),
-        db: RefCell::new(HistoryDb::default()),
-        query: RefCell::new(String::new()),
-        shown_query: RefCell::new(String::new()),
-        load_gen: Cell::new(0),
+        turn_on,
+        absent,
+        scrolled,
+        list,
+        rows: RefCell::default(),
+        older,
+        clear,
+        pending: RefCell::default(),
+        query: RefCell::default(),
+        shown_query: RefCell::default(),
+        load: Cell::new(0),
+        reload_due: Cell::new(false),
+        more: Cell::new(false),
+        fetching: Cell::new(false),
         has_history: Cell::new(false),
-        toast: toast.clone(),
-        saver: saver.clone(),
         hotkey,
         ctx,
     }

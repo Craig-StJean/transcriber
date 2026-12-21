@@ -2925,12 +2925,17 @@ dependencies = [
 name = "transcriber-settings"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
  "dirs",
+ "futures-util",
  "gtk4",
  "libadwaita",
- "rusqlite",
+ "serde",
  "serde_json",
+ "tokio",
+ "transcriber-client",
  "transcriber-core",
+ "zbus",
 ]
 
 [[package]]

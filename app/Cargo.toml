@@ -9,14 +9,18 @@ name = "transcriber-settings"
 path = "src/main.rs"
 
 [dependencies]
-transcriber-core = { workspace = true }
+transcriber-core   = { workspace = true }
+transcriber-client = { workspace = true }
 
-gtk4       = { version = "0.11" }
+gtk4       = { version = "0.11", features = ["v4_12"] }
 libadwaita = { version = "0.9", features = ["v1_9"] }
-# v1_9 enables: SpinRow/ButtonRow (1.6), InlineViewSwitcher/WrapBox (1.7),
-#               ShortcutsDialog/ShortcutLabel/PreferencesGroup.bind_model (1.8),
-#               Sidebar/ViewSwitcherSidebar/WrapBox/NoneAnimationTarget (1.9)
+# v1_9 enables: ToggleGroup/WrapBox (1.7), ShortcutsDialog (1.8),
+#               ViewSwitcherSidebar and view stack sections (1.9)
 
-dirs       = { workspace = true }
-serde_json = { workspace = true }
-rusqlite   = { version = "0.39", features = ["bundled"] }
+anyhow       = { workspace = true }
+dirs         = { workspace = true }
+futures-util = { workspace = true }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+tokio        = { workspace = true }
+zbus         = { workspace = true }
