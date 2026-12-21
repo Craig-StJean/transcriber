@@ -93,7 +93,7 @@
           inherit src;
           cargoLock.lockFile = ./Cargo.lock;
 
-          nativeBuildInputs = nativeBuildInputs ++ [ pkgs.installShellFiles ];
+          nativeBuildInputs = nativeBuildInputs ++ [ pkgs.installShellFiles pkgs.makeWrapper ];
           inherit buildInputs;
 
           # The tests need no display, network or sound, so they run in the
@@ -105,6 +105,11 @@
             # Only for the home-manager module, so not on PATH.
             mkdir -p $out/libexec
             mv $out/bin/transcriber-config-upgrade $out/libexec/
+
+            # pw-play, for playing recordings from the history. A suffix, so
+            # the system's own PipeWire tools win.
+            wrapProgram $out/bin/transcriber-settings \
+              --suffix PATH : ${lib.makeBinPath [ pkgs.pipewire ]}
 
             ext=$out/share/gnome-shell/extensions/transcriber@local
             mkdir -p $ext

@@ -191,7 +191,7 @@ The settings app writes `~/.config/transcriber/config.json`. You can edit it too
 ## Offline
 
 1. Install whisper.cpp, so that `whisper-cli` is on the daemon's `PATH` (NixOS: `programs.transcriber.offline.enable = true`).
-2. Get a model in the settings app, or put a [ggml file](https://huggingface.co/ggerganov/whisper.cpp/tree/main) such as `ggml-base.en.bin` in `~/.local/share/transcriber/models/`.
+2. Run `transcriber models download base.en`, or put a [ggml file](https://huggingface.co/ggerganov/whisper.cpp/tree/main) such as `ggml-base.en.bin` in `~/.local/share/transcriber/models/`.
 3. Use it always, or only when the main provider can't be reached:
 
 ```json
