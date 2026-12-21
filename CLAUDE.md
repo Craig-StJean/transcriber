@@ -11,6 +11,7 @@ nix develop                      # build shell; on NixOS plain cargo can't find 
 cargo test -p transcriber-core   # one crate (packages: core, client, cli, daemon, overlay as transcriber-*; app is transcriber-settings)
 cargo clippy --workspace --all-targets -- -D warnings
 nix flake check                  # package, module, merge and installer tests, shellcheck, extension tests
+python3 tests/end-to-end.py      # real daemon, overlay and CLI in a headless Sway; see its header for what it needs
 bash install.sh                  # build from source and install for this user
 
 journalctl --user -u transcriber-daemon.service -f
