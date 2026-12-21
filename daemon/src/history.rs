@@ -131,6 +131,11 @@ impl Store {
 
     fn with(mut conn: Connection, dir: &Path) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // The text is announced after its row is saved, so don't wait for the
+        // disk each time. A crash of the daemon still loses nothing; a power
+        // cut may lose the last few rows, but doesn't damage the database.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         migrate(&mut conn)?;
         Ok(Self { conn: Mutex::new(conn), dir: dir.to_path_buf() })
     }

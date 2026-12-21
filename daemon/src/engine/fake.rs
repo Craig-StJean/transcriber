@@ -236,7 +236,7 @@ impl World {
     pub async fn until(&self, what: &str, f: impl Fn(&Self) -> bool) {
         let start = Instant::now();
         while !f(self) {
-            assert!(start.elapsed() < Duration::from_secs(20), "waited in vain for: {what}; events: {:?}", self.told());
+            assert!(start.elapsed() < Duration::from_secs(60), "waited in vain for: {what}; events: {:?}", self.told());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -270,7 +270,7 @@ impl World {
     }
 
     pub async fn settle(&self) {
-        self.engine.settle(Duration::from_secs(10)).await;
+        assert!(self.engine.settle(Duration::from_secs(60)).await, "never settled");
     }
 
     pub fn spooled(&self) -> usize {

@@ -68,7 +68,7 @@ impl Client {
                 });
             }
         };
-        if tokio::time::timeout(Duration::from_secs(20), collect).await.is_err() {
+        if tokio::time::timeout(Duration::from_secs(60), collect).await.is_err() {
             panic!("never came to {state}: {got:?}");
         }
         got

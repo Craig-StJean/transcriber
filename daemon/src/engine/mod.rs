@@ -190,9 +190,10 @@ impl Engine {
         Unsettled(self.clone())
     }
 
-    /// Wait until earlier recordings are where they belong.
-    async fn settle(&self, limit: Duration) {
-        let _ = tokio::time::timeout(limit, self.unsettled.subscribe().wait_for(|n| *n == 0)).await;
+    /// Wait until earlier recordings are where they belong. False if that
+    /// takes too long.
+    async fn settle(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, self.unsettled.subscribe().wait_for(|n| *n == 0)).await.is_ok()
     }
 
     // ── Sessions ─────────────────────────────────────────────────────────────
@@ -301,7 +302,10 @@ impl Engine {
             return Err("Already recording or transcribing.".into());
         }
         // It may have been cancelled a moment ago.
-        self.settle(Duration::from_secs(5)).await;
+        if !self.settle(Duration::from_secs(10)).await {
+            // Going ahead would bring back an older one.
+            return Err("The last recording is still being saved. Try again in a moment.".into());
+        }
         let store = self.parts.store.clone();
         let entry = blocking(move || store.latest_recoverable()).await.map_err(say)?.ok_or("There is no recording to recover.")?;
         let begun = self.begin(State::Transcribing, true).ok_or("Already recording or transcribing.")?;
