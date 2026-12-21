@@ -1,231 +1,178 @@
-//! Setup checks. Every `run` function may spawn processes or read files, so
-//! callers run them on a worker thread.
+//! What the Status page checks. Finding out may start programs or read files
+//! and happens on a worker thread; judging the answers is plain logic.
 
-use common::config;
+use std::path::PathBuf;
+use std::process::{Command, Output};
 
-use crate::ext_settings::is_gnome;
+use transcriber_core::config::{self, Config};
 
-/// `Err` carries a specific failure message, or an empty string to use the
-/// check's generic `fail_msg`.
-pub type CheckResult = Result<(), String>;
+use crate::daemon::CallError;
+use crate::{edit, ext_settings};
 
-pub enum FixAction {
-    RunCommand {
-        btn_label: &'static str,
-        program:   &'static str,
-        args:      &'static [&'static str],
-    },
-    CopyText {
-        btn_label: &'static str,
-        text:      &'static str,
-    },
-    GoToSettings,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Good,
+    Bad,
 }
 
-pub struct StatusCheck {
-    pub title:    &'static str,
-    pub ok_msg:   &'static str,
-    pub fail_msg: &'static str,
-    pub run:      fn() -> CheckResult,
-    pub fix:      Option<FixAction>,
+/// A program to run to put something right, and the button for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fix {
+    pub label: &'static str,
+    pub run:   &'static [&'static str],
 }
 
-fn flag(ok: bool) -> CheckResult {
-    if ok { Ok(()) } else { Err(String::new()) }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub level: Level,
+    pub text:  String,
+    pub fix:   Option<Fix>,
 }
 
-/// Whether `name` is installed, checking both the install.sh location
-/// (~/.local/bin) and anywhere on `$PATH`. The PATH check covers NixOS /
-/// home-manager, where binaries live in the read-only Nix store rather than
-/// ~/.local/bin.
-fn binary_available(name: &str, local_subpath: &str) -> bool {
-    if dirs::home_dir()
-        .map(|h| h.join(local_subpath).exists())
-        .unwrap_or(false)
-    {
-        return true;
+fn good(text: impl Into<String>) -> Finding {
+    Finding { level: Level::Good, text: text.into(), fix: None }
+}
+
+fn bad(text: impl Into<String>, fix: Option<Fix>) -> Finding {
+    Finding { level: Level::Bad, text: text.into(), fix }
+}
+
+const START_DAEMON: Fix =
+    Fix { label: "Start", run: &["systemctl", "--user", "start", "transcriber-daemon.service"] };
+pub const RESTART_DAEMON: Fix =
+    Fix { label: "Restart", run: &["systemctl", "--user", "restart", "transcriber-daemon.service"] };
+const START_OVERLAY: Fix =
+    Fix { label: "Start", run: &["systemctl", "--user", "start", "transcriber-overlay.service"] };
+const ENABLE_EXTENSION: Fix = Fix { label: "Enable", run: &["gnome-extensions", "enable", ext_settings::EXTENSION_ID] };
+
+/// `version` is the daemon's answer, or `None` if it isn't on the bus.
+pub fn daemon(version: Option<Result<String, CallError>>, own: &str) -> Finding {
+    match version {
+        None                                            => bad("Not running", Some(START_DAEMON)),
+        Some(Ok(v)) if v == own                         => good(format!("Running, version {v}")),
+        Some(Ok(v)) => bad(format!("Version {v} is running, but this app is {own}"), Some(RESTART_DAEMON)),
+        Some(Err(CallError::Outdated)) => bad("An older version is running", Some(RESTART_DAEMON)),
+        Some(Err(e))                   => bad(format!("Not answering: {e}"), Some(RESTART_DAEMON)),
     }
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|p| p.join(name).exists()))
-        .unwrap_or(false)
 }
 
-fn service_active(service: &str) -> bool {
-    std::process::Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", service])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+/// How the GNOME extension is doing, as far as could be found out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extension {
+    pub installed: bool,
+    /// GNOME Shell only notices a new extension at login.
+    pub loaded:    bool,
+    pub enabled:   bool,
 }
 
-fn check_daemon_installed() -> CheckResult {
-    flag(binary_available("transcriber-daemon", ".local/bin/transcriber-daemon"))
+pub fn extension(e: Extension) -> Finding {
+    match e {
+        Extension { loaded: true, enabled: true, .. }  => good("On"),
+        Extension { loaded: true, enabled: false, .. } => bad("Off", Some(ENABLE_EXTENSION)),
+        Extension { installed: true, .. } => bad("Log out and in again to load it", None),
+        _ => bad("Not installed. Run install.sh, or see the README.", None),
+    }
 }
 
-fn check_daemon_running() -> CheckResult {
-    flag(service_active("transcriber-daemon.service"))
+pub fn overlay(running: bool, installed: bool) -> Finding {
+    match (running, installed) {
+        (true, _)      => good("Running"),
+        (false, true)  => bad("Not running", Some(START_OVERLAY)),
+        (false, false) => bad("Not installed. Run install.sh, or see the README.", None),
+    }
 }
 
-fn check_overlay_installed() -> CheckResult {
-    flag(binary_available("transcriber-overlay", ".local/bin/transcriber-overlay"))
+/// The offline model, if the config uses one.
+pub fn offline_model(cfg: &Config) -> Option<Finding> {
+    let model = edit::offline_model(cfg)?;
+    if model.is_empty() {
+        return Some(bad("No model is chosen for offline transcription", None));
+    }
+    let path = edit::offline_model_path(model, &config::data_dir());
+    Some(match path.exists() {
+        true  => good(format!("{model} is on this computer")),
+        false => bad(format!("{model} isn't on this computer. Expected {}", path.display()), None),
+    })
 }
 
-fn check_overlay_running() -> CheckResult {
-    flag(service_active("transcriber-overlay.service"))
+fn output(program: &str, args: &[&str]) -> Option<Output> {
+    Command::new(program).args(args).output().ok()
 }
 
-fn check_extension_installed() -> CheckResult {
-    flag(
-        dirs::data_local_dir()
-            .map(|d| d.join("gnome-shell/extensions/transcriber@local").exists())
-            .unwrap_or(false),
-    )
+fn lists_extension(args: &[&str]) -> bool {
+    output("gnome-extensions", args)
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == ext_settings::EXTENSION_ID))
 }
 
-fn check_extension_loaded() -> CheckResult {
-    flag(
-        std::process::Command::new("gnome-extensions")
-            .args(["list"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("transcriber@local"))
-            .unwrap_or(false),
-    )
+pub fn look_for_extension() -> Extension {
+    Extension {
+        installed: ext_settings::extension_dir().is_some(),
+        loaded:    lists_extension(&["list"]),
+        enabled:   lists_extension(&["list", "--enabled"]),
+    }
 }
 
-fn check_extension_enabled() -> CheckResult {
-    flag(
-        std::process::Command::new("gsettings")
-            .args(["get", "org.gnome.shell", "enabled-extensions"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("transcriber@local"))
-            .unwrap_or(false),
-    )
+pub fn overlay_installed() -> bool {
+    let local = dirs::home_dir().map(|h| h.join(".local/bin"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = local.into_iter().chain(std::env::split_paths(&path)).collect();
+    dirs.iter().any(|d| d.join("transcriber-overlay").exists())
 }
 
-/// Checks every key the current configuration will actually use, mirroring
-/// the daemon's choice of path: streaming (only if post-processing is off)
-/// needs the Deepgram key instead of the batch key, and post-processing
-/// needs its own key on top.
-fn check_api_keys() -> CheckResult {
-    let cfg = config::load().map_err(|e| format!("config.json could not be read: {e}"))?;
-    let streaming = cfg.streaming_enabled && !cfg.postprocess_enabled;
-    let mut missing = Vec::new();
-    if streaming {
-        if cfg.deepgram_api_key.is_empty() {
-            missing.push("Deepgram");
+pub fn service_active(name: &str) -> bool {
+    output("systemctl", &["--user", "is-active", "--quiet", name]).is_some_and(|o| o.status.success())
+}
+
+/// Run a fix; the error is what to tell the user.
+pub fn apply(fix: Fix) -> Result<(), String> {
+    let (program, args) = fix.run.split_first().expect("a fix names a program");
+    let o = Command::new(program).args(args).output().map_err(|e| format!("Couldn't run {program}: {e}"))?;
+    if o.status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&o.stderr);
+    let why = why.lines().find(|l| !l.trim().is_empty()).unwrap_or("it gave no reason");
+    Err(format!("{program} failed: {}", why.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_daemon_of_another_version_is_pointed_out() {
+        assert_eq!(daemon(None, "1").fix, Some(START_DAEMON));
+        assert_eq!(daemon(Some(Ok("1".into())), "1").level, Level::Good);
+        for reply in [Ok("0".to_string()), Err(CallError::Outdated), Err(CallError::TimedOut)] {
+            assert_eq!(daemon(Some(reply), "1").fix, Some(RESTART_DAEMON));
         }
-    } else if cfg.active_key().is_empty() {
-        missing.push("transcription");
     }
-    if cfg.postprocess_enabled && cfg.active_postprocess_key().is_empty() {
-        missing.push("post-processing");
+
+    #[test]
+    fn front_ends() {
+        let e = |installed, loaded, enabled| extension(Extension { installed, loaded, enabled });
+        assert_eq!(e(true, true, true).level, Level::Good);
+        assert_eq!(e(false, true, true).level, Level::Good, "installed where we didn't look");
+        assert_eq!(e(true, true, false).fix, Some(ENABLE_EXTENSION));
+        assert!(e(true, false, false).text.contains("Log out"));
+        assert!(e(false, false, false).text.contains("Not installed"));
+        assert_eq!(overlay(false, true).fix, Some(START_OVERLAY));
+        assert_eq!(overlay(true, false).level, Level::Good, "started some other way");
     }
-    match missing.as_slice() {
-        [] => Ok(()),
-        [one] => Err(format!("No {one} API key — transcription will fail")),
-        many => Err(format!("No {} API keys — transcription will fail", many.join(" or "))),
+
+    #[test]
+    fn the_offline_model_matters_only_when_used() {
+        let mut cfg = Config::default();
+        assert_eq!(offline_model(&cfg), None);
+        cfg.transcription.provider = "offline".into();
+        cfg.providers.get_mut("offline").unwrap().transcribe_model = "/no/such/model.bin".into();
+        assert_eq!(offline_model(&cfg).unwrap().level, Level::Bad);
     }
-}
 
-const DAEMON_INSTALLED_CHECK: StatusCheck = StatusCheck {
-    title:    "Daemon installed",
-    ok_msg:   "Binary found in ~/.local/bin or on $PATH",
-    fail_msg: "Binary not found — run install.sh (or rebuild your Nix config)",
-    run:      check_daemon_installed,
-    fix:      Some(FixAction::CopyText {
-        btn_label: "Copy command",
-        text:      "bash install.sh",
-    }),
-};
-
-const DAEMON_RUNNING_CHECK: StatusCheck = StatusCheck {
-    title:    "Daemon running",
-    ok_msg:   "systemd service is active",
-    fail_msg: "Service not running",
-    run:      check_daemon_running,
-    fix:      Some(FixAction::RunCommand {
-        btn_label: "Start daemon",
-        program:   "systemctl",
-        args:      &["--user", "enable", "--now", "transcriber-daemon.service"],
-    }),
-};
-
-const API_KEY_CHECK: StatusCheck = StatusCheck {
-    title:    "API keys configured",
-    ok_msg:   "Every provider in use has a key",
-    fail_msg: "Missing API key — transcription will fail",
-    run:      check_api_keys,
-    fix:      Some(FixAction::GoToSettings),
-};
-
-/// Checks shown on GNOME Shell sessions: the hotkey + VU meter come from the
-/// GNOME extension.
-const GNOME_CHECKS: &[StatusCheck] = &[
-    DAEMON_INSTALLED_CHECK,
-    DAEMON_RUNNING_CHECK,
-    StatusCheck {
-        title:    "Extension installed",
-        ok_msg:   "Found in ~/.local/share/gnome-shell/extensions/",
-        fail_msg: "Extension not found — run install.sh",
-        run:      check_extension_installed,
-        fix:      Some(FixAction::CopyText {
-            btn_label: "Copy command",
-            text:      "bash install.sh",
-        }),
-    },
-    StatusCheck {
-        title:    "Extension loaded by GNOME Shell",
-        ok_msg:   "GNOME Shell has scanned the extension",
-        fail_msg: "Not loaded yet — log out and back in on Wayland",
-        run:      check_extension_loaded,
-        fix:      Some(FixAction::CopyText {
-            btn_label: "Copy logout command",
-            text:      "gnome-session-quit --logout",
-        }),
-    },
-    StatusCheck {
-        title:    "Extension enabled",
-        ok_msg:   "Enabled in GNOME Shell",
-        fail_msg: "Extension loaded but not enabled",
-        run:      check_extension_enabled,
-        fix:      Some(FixAction::RunCommand {
-            btn_label: "Enable extension",
-            program:   "gnome-extensions",
-            args:      &["enable", "transcriber@local"],
-        }),
-    },
-    API_KEY_CHECK,
-];
-
-/// Checks shown on wlroots compositors (Hyprland / Sway / KDE): the hotkey +
-/// VU meter come from the standalone overlay binary, not a GNOME extension.
-const WLROOTS_CHECKS: &[StatusCheck] = &[
-    DAEMON_INSTALLED_CHECK,
-    DAEMON_RUNNING_CHECK,
-    StatusCheck {
-        title:    "Overlay installed",
-        ok_msg:   "Binary found in ~/.local/bin or on $PATH",
-        fail_msg: "Overlay not found — run install.sh (or enable it in your Nix config)",
-        run:      check_overlay_installed,
-        fix:      Some(FixAction::CopyText {
-            btn_label: "Copy command",
-            text:      "bash install.sh",
-        }),
-    },
-    StatusCheck {
-        title:    "Overlay running",
-        ok_msg:   "systemd service is active",
-        fail_msg: "Overlay not running",
-        run:      check_overlay_running,
-        fix:      Some(FixAction::RunCommand {
-            btn_label: "Start overlay",
-            program:   "systemctl",
-            args:      &["--user", "enable", "--now", "transcriber-overlay.service"],
-        }),
-    },
-    API_KEY_CHECK,
-];
-
-pub fn active_checks() -> &'static [StatusCheck] {
-    if is_gnome() { GNOME_CHECKS } else { WLROOTS_CHECKS }
+    #[test]
+    fn a_failed_fix_says_why() {
+        let e = apply(Fix { label: "", run: &["sh", "-c", "echo broken >&2; exit 1"] }).unwrap_err();
+        assert_eq!(e, "sh failed: broken");
+        assert!(apply(Fix { label: "", run: &["true"] }).is_ok());
+    }
 }
