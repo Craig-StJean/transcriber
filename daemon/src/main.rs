@@ -1,61 +1,85 @@
-mod api;
-mod audio;
-mod audio_cues;
-mod connections;
-mod db;
-mod dbus;
-mod streaming;
+//! The daemon: records, transcribes, polishes, remembers. Front ends reach it
+//! over D-Bus. See `docs/architecture.md`.
 
-use anyhow::Result;
+mod audio;
+mod connections;
+mod cues;
+mod dbus;
+mod engine;
+mod history;
+mod pipeline;
+mod providers;
+mod recorder;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+use anyhow::Result;
+use tokio::signal::unix::{signal, SignalKind};
+use tracing_subscriber::EnvFilter;
+use transcriber_core::config;
+
+/// How often to look for recordings past their time while nothing happens.
+const PURGE_EVERY: Duration = Duration::from_secs(600);
+
+fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         println!("transcriber-daemon {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // While there is only one thread: this may set an environment variable.
+    audio::capture::provide_cookie(&config::data_dir());
+    tokio::runtime::Runtime::new()?.block_on(run())
+}
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+async fn run() -> Result<()> {
+    // The PulseAudio client calls every ordinary goodbye an error; real ones
+    // reach us through the stream.
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+        .add_directive("pulseaudio=off".parse()?);
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+    // Before anything else, so that a stop during startup isn't missed.
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
 
-    tracing::info!("transcriber-daemon starting");
+    let (outbox, outgoing) = dbus::outbox();
+    let dir = config::data_dir();
+    let store = history::Store::open(&dir).or_else(|e| {
+        tracing::error!("the history can't be used: {e:#}");
+        engine::Sink::notice(&*outbox, "The history can't be opened, so new texts won't be saved. Dictation still works.");
+        history::Store::in_memory(&dir)
+    })?;
+    let services = Arc::new(providers::Services::new()?);
+    let http     = services.http().clone();
+    let engine   = engine::Engine::new(engine::Parts {
+        mic:      Arc::new(audio::capture::SystemMicrophone),
+        speech:   services.clone(),
+        polisher: services,
+        cues:     Arc::new(cues::Tones),
+        sink:     outbox,
+        settings: Arc::new(engine::ConfigFile),
+        store:    Arc::new(store),
+    });
 
-    let cfg = common::config::load()?;
-    tracing::info!("config loaded from {}", common::config::config_path().display());
+    let _conn = dbus::serve(dbus::Interface::new(engine.clone(), http), outgoing).await?;
+    tracing::info!("transcriber-daemon {} is ready", env!("CARGO_PKG_VERSION"));
 
-    if cfg.active_key().is_empty() {
-        tracing::warn!(
-            "api_key is empty — transcription will fail until you set it in {}",
-            common::config::config_path().display()
-        );
+    let housekeeping = engine.clone();
+    tokio::spawn(async move {
+        housekeeping.adopt_leftovers().await;
+        loop {
+            tokio::time::sleep(PURGE_EVERY).await;
+            housekeeping.purge().await;
+        }
+    });
+
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
     }
-
-    let db = Arc::new(db::Database::open()?);
-
-    // reqwest has no timeouts by default, so a stalled connection would leave
-    // the daemon in Transcribing forever. 120 s covers uploading a
-    // max-length recording on a slow uplink plus the provider's processing.
-    let http_client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
-        .build()?;
-
-    let iface = dbus::TranscriberInterface::new(cfg, http_client, db);
-
-    let _conn = dbus::build_connection(iface).await?;
-
-    tracing::info!(
-        "DBus service '{}' registered, waiting for commands",
-        common::dbus::SERVICE_NAME
-    );
-
-    // Run forever — the connection is kept alive by holding `_conn`
-    std::future::pending::<()>().await;
-    Ok(())
+    tracing::info!("shutting down");
+    engine.shut_down().await;
+    // Blocked threads, such as one opening a microphone, are not waited for.
+    std::process::exit(0);
 }

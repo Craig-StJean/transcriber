@@ -9,39 +9,35 @@ name = "transcriber-daemon"
 path = "src/main.rs"
 
 [dependencies]
-# Shared config, events and session rules
 transcriber-core = { workspace = true }
 
-# Async runtime
-# `fs` for reading WAVs on retry without blocking the runtime
-tokio = { workspace = true, features = ["fs"] }
+# `process` runs whisper.cpp, `signal` saves the recording on SIGTERM.
+tokio = { workspace = true, features = ["process", "io-util", "signal"] }
+zbus  = { workspace = true }
 
-# DBus IPC
-zbus = { workspace = true }
+# Audio in and out. ALSA's default device reaches PipeWire or PulseAudio; the
+# PulseAudio host (pure Rust) is what can list and pick individual microphones.
+cpal    = { version = "0.18", features = ["pulseaudio"] }
+# FLAC, for uploads and stored recordings: pure Rust, encoder and decoder.
+flacenc = { version = "0.5", default-features = false }
+claxon  = "0.4"
 
-# Audio capture (uses ALSA/PipeWire backend automatically on Fedora)
-cpal = "0.17"
+# Pure-Rust TLS, no OpenSSL dependency.
+reqwest           = { version = "0.13", default-features = false, features = ["rustls", "json", "multipart"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+futures-util      = { workspace = true }
 
-# HTTP client — pure-Rust TLS, no OpenSSL dependency
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "multipart"] }
-
-# SQLite history — bundled so no system libsqlite3 required
+# Bundled, so no system libsqlite3 is needed.
 rusqlite = { version = "0.39", features = ["bundled"] }
 
-# Serialization (for API response parsing)
-serde      = { workspace = true }
-serde_json = { workspace = true }
-
-# Error handling
-anyhow = { workspace = true }
-
-# Logging
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+anyhow             = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-# XDG dirs (data dir for history.db)
-dirs = { workspace = true }
-
-# WebSocket client — pure-Rust TLS, no OpenSSL dependency
-tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
-futures-util      = { version = "0.3", default-features = false, features = ["sink", "std"] }
+[dev-dependencies]
+transcriber-client = { workspace = true }
+tempfile           = "3"
+zbus               = { workspace = true, features = ["p2p"] }
+tokio              = { workspace = true, features = ["test-util", "net"] }

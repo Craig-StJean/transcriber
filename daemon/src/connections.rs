@@ -1,26 +1,21 @@
-//! Connection tests for the settings app's "Test connections" button.
+//! Connection tests for the settings app.
 //!
-//! Each configured provider gets one cheap authenticated GET — a model list or
-//! a project list — rather than a real transcription, so a test costs nothing
-//! and needs no audio. Failures are reported per provider, never as a DBus
-//! error: a bad Deepgram key shouldn't hide that Groq is fine.
+//! Each provider in use gets one cheap authenticated request, a list of
+//! models or projects, rather than a transcription, so a test costs nothing.
 
 use std::time::Duration;
 
-use anyhow::Result;
+use futures_util::future::join_all;
 use serde::Serialize;
+use serde_json::Value;
+use transcriber_core::config::{Config, Kind, Provider};
 
-use crate::api::{self, ApiError};
-use common::config::AppConfig;
+use crate::providers::{fetch, whisper_cpp};
 
-/// Per-check budget. The daemon's shared client allows 120 s for uploads,
-/// which is far too long for someone watching a spinner.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Someone is watching a spinner.
+const LIMIT: Duration = Duration::from_secs(10);
 
-const GROQ_MODELS_URL:       &str = "https://api.groq.com/openai/v1/models";
-const DEEPGRAM_PROJECTS_URL: &str = "https://api.deepgram.com/v1/projects";
-
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 pub struct Check {
     pub name:   String,
     pub ok:     bool,
@@ -29,232 +24,107 @@ pub struct Check {
 
 impl Check {
     fn new(name: String, result: Result<String, String>) -> Self {
-        match result {
-            Ok(detail)  => Self { name, ok: true,  detail },
-            Err(detail) => Self { name, ok: false, detail },
-        }
+        let ok = result.is_ok();
+        Self { name, ok, detail: result.unwrap_or_else(|e| e) }
     }
 }
 
-// ── Labels and preconditions (shared with dbus.rs) ────────────────────────────
-
-pub fn provider_label(cfg: &AppConfig) -> &'static str {
-    match cfg.provider.as_str() {
-        "groq" => "Groq",
-        _      => "Custom endpoint",
+/// Test every provider `cfg` would use, all at once. `problem` is what is
+/// wrong with the settings file itself.
+pub async fn test_all(http: &reqwest::Client, cfg: &Config, problem: Option<String>) -> Vec<Check> {
+    let mut roles = vec![("Transcription", cfg.transcriber(), cfg.transcription.provider.as_str(), false)];
+    if !cfg.transcription.fallback.is_empty() && cfg.transcription.fallback != cfg.transcription.provider {
+        roles.push(("Fallback", cfg.fallback_transcriber(), &cfg.transcription.fallback, false));
     }
+    if cfg.polish.enabled {
+        roles.push(("Polishing", cfg.polisher(), &cfg.polish.provider, true));
+    }
+    let checks = join_all(roles.into_iter().map(|(role, found, id, polishes)| async move {
+        let Some((id, provider)) = found else {
+            return Check::new(role.into(), Err(format!("there is no provider called \"{id}\"")));
+        };
+        Check::new(format!("{role} ({})", provider.label(id)), check(http, provider, polishes).await)
+    }))
+    .await;
+    let file = problem.map(|p| Check::new("Settings file".into(), Err(format!("{p}. Using the last settings that worked."))));
+    file.into_iter().chain(checks).collect()
 }
 
-pub fn postprocess_label(cfg: &AppConfig) -> &'static str {
-    match cfg.postprocess_provider.as_str() {
-        "groq"   => "Groq",
-        "gemini" => "Gemini",
-        _        => "Custom endpoint",
+async fn check(http: &reqwest::Client, p: &Provider, polishes: bool) -> Result<String, String> {
+    if !(if polishes { p.kind.polishes() } else { p.kind.transcribes() }) {
+        return Err("can't do this".into());
     }
-}
-
-/// Why post-processing can't run with this config, if it can't. Independent
-/// of `postprocess_enabled`: re-polishing a history entry is allowed with the
-/// live pass switched off, as long as a provider is set up.
-pub fn postprocess_problem(cfg: &AppConfig) -> Option<String> {
-    let label = postprocess_label(cfg);
-    if cfg.active_postprocess_url().is_empty() {
-        Some(format!("no {label} URL configured"))
-    } else if cfg.active_postprocess_key().is_empty() {
-        Some(format!("no {label} API key configured"))
-    } else {
-        None
-    }
-}
-
-// ── Checks ────────────────────────────────────────────────────────────────────
-
-/// Test every provider the config would actually use, concurrently.
-/// Streaming and post-processing are skipped unless enabled.
-pub async fn test_all(client: &reqwest::Client, cfg: &AppConfig) -> Vec<Check> {
-    let transcription = async {
-        Check::new(
-            format!("Transcription ({})", provider_label(cfg)),
-            check_transcription(client, cfg).await,
-        )
-    };
-    let streaming = async {
-        if !cfg.streaming_enabled {
-            return None;
-        }
-        Some(Check::new("Streaming (Deepgram)".into(), check_deepgram(client, cfg).await))
-    };
-    let postprocess = async {
-        if !cfg.postprocess_enabled {
-            return None;
-        }
-        Some(Check::new(
-            format!("Post-processing ({})", postprocess_label(cfg)),
-            check_postprocess(client, cfg).await,
-        ))
-    };
-
-    let (t, s, p) = tokio::join!(transcription, streaming, postprocess);
-    std::iter::once(t).chain(s).chain(p).collect()
-}
-
-async fn check_transcription(client: &reqwest::Client, cfg: &AppConfig) -> Result<String, String> {
-    if cfg.provider == "groq" {
-        if cfg.groq_api_key.is_empty() {
-            return Err("no Groq API key configured".into());
-        }
-        let list = get(client, GROQ_MODELS_URL, Auth::Bearer(&cfg.groq_api_key)).await.map_err(fmt_err)?;
-        return require_model(&list, &cfg.groq_model);
-    }
-
-    if cfg.custom_api_url.is_empty() {
-        return Err("no endpoint URL configured".into());
-    }
-    // Custom endpoints may be keyless (a local whisper server), so no key is
-    // not an error here — the server will say so if it wants one.
-    let url = models_url(&cfg.custom_api_url, "/audio/transcriptions");
-    probe_custom(client, &url, &cfg.custom_api_key, &cfg.custom_model).await
-}
-
-async fn check_deepgram(client: &reqwest::Client, cfg: &AppConfig) -> Result<String, String> {
-    if cfg.deepgram_api_key.is_empty() {
-        return Err("no Deepgram API key configured".into());
-    }
-    get(client, DEEPGRAM_PROJECTS_URL, Auth::Token(&cfg.deepgram_api_key)).await.map_err(fmt_err)?;
-    Ok(ok_detail(&cfg.deepgram_model))
-}
-
-async fn check_postprocess(client: &reqwest::Client, cfg: &AppConfig) -> Result<String, String> {
-    if let Some(problem) = postprocess_problem(cfg) {
+    if let Some(problem) = p.problem() {
         return Err(problem);
     }
-    let url   = models_url(cfg.active_postprocess_url(), "/chat/completions");
-    let key   = cfg.active_postprocess_key();
-    let model = cfg.active_postprocess_model();
-    match cfg.postprocess_provider.as_str() {
-        "groq" | "gemini" => {
-            let list = get(client, &url, Auth::Bearer(key)).await.map_err(fmt_err)?;
-            require_model(&list, model)
+    let model = if polishes { &p.polish_model } else { &p.transcribe_model };
+    let key   = p.key()?;
+    match p.kind {
+        Kind::WhisperCpp => whisper_cpp::check(model).await.map(|()| ok(model)),
+        Kind::Deepgram   => {
+            let url = p.models_url().replace("/models", "/projects");
+            let request = http.get(url).timeout(LIMIT).header("Authorization", format!("Token {}", key.unwrap_or_default()));
+            fetch(request).await.map(|_| ok(model)).map_err(|e| e.message)
         }
-        _ => probe_custom(client, &url, key, model).await,
-    }
-}
-
-/// A user-supplied OpenAI-compatible server: any 2xx proves the URL and key,
-/// and a 404 still proves the server is up — plenty of local servers
-/// implement only the one endpoint we need and no model list.
-async fn probe_custom(client: &reqwest::Client, url: &str, key: &str, model: &str) -> Result<String, String> {
-    let auth = if key.is_empty() { Auth::None } else { Auth::Bearer(key) };
-    match get(client, url, auth).await {
-        Ok(_) => Ok(ok_detail(model)),
-        Err(e) if e.downcast_ref::<ApiError>().is_some_and(|a| a.status == reqwest::StatusCode::NOT_FOUND) => {
-            Ok("reachable (no /models endpoint)".into())
+        Kind::Groq | Kind::Gemini | Kind::Openai => {
+            let mut request = http.get(p.models_url()).timeout(LIMIT);
+            if let Some(key) = key {
+                request = request.bearer_auth(key);
+            }
+            match fetch(request).await {
+                Ok(list) if p.kind != Kind::Openai && !is_listed(&list, model) => Err(format!("model {model} not found")),
+                Ok(_)  => Ok(ok(model)),
+                // Many local servers have nothing but the one endpoint we
+                // need. Any answer that isn't about the key shows it is up.
+                Err(e) if p.kind == Kind::Openai && matches!(e.status, Some(404 | 405)) => Ok("reachable, but it has no list of models to check".into()),
+                Err(e) => Err(e.message),
+            }
         }
-        Err(e) => Err(fmt_err(e)),
     }
 }
 
-fn ok_detail(model: &str) -> String {
-    if model.is_empty() { "OK".into() } else { format!("OK — {model}") }
+fn ok(model: &str) -> String {
+    if model.is_empty() { "OK".into() } else { format!("OK, {model}") }
 }
 
-fn require_model(list: &serde_json::Value, model: &str) -> Result<String, String> {
-    if model_listed(list, model) {
-        Ok(ok_detail(model))
-    } else {
-        Err(format!("model {model} not found"))
-    }
-}
-
-fn fmt_err(e: anyhow::Error) -> String {
-    tracing::warn!("connection test failed: {e}");
-    api::error_detail(&e)
-}
-
-// ── HTTP ──────────────────────────────────────────────────────────────────────
-
-enum Auth<'a> {
-    None,
-    Bearer(&'a str),
-    /// Deepgram's scheme: `Authorization: Token <key>`.
-    Token(&'a str),
-}
-
-async fn get(client: &reqwest::Client, url: &str, auth: Auth<'_>) -> Result<serde_json::Value> {
-    let req = client.get(url).timeout(PROBE_TIMEOUT);
-    let req = match auth {
-        Auth::None      => req,
-        Auth::Bearer(k) => req.bearer_auth(k),
-        Auth::Token(k)  => req.header(reqwest::header::AUTHORIZATION, format!("Token {k}")),
-    };
-    let response = api::check_status(req.send().await?).await?;
-    // A non-JSON 2xx still proves the credentials; it just lists no models.
-    Ok(response.json().await.unwrap_or(serde_json::Value::Null))
-}
-
-// ── Pure helpers ──────────────────────────────────────────────────────────────
-
-/// The OpenAI-style `/models` URL for an endpoint URL: strip `suffix` (the
-/// operation path) and a trailing slash, then append `/models`. A URL that
-/// doesn't end in `suffix` is treated as already being the API base.
-fn models_url(endpoint: &str, suffix: &str) -> String {
-    let base = endpoint.trim().trim_end_matches('/');
-    let base = base.strip_suffix(suffix).unwrap_or(base).trim_end_matches('/');
-    format!("{base}/models")
-}
-
-/// Whether `model` appears in an OpenAI-style `{"data":[{"id":…}]}` list.
-/// Gemini's compatibility endpoint lists ids as "models/<name>" while the
-/// chat endpoint accepts the bare name, so either form matches either form.
-fn model_listed(list: &serde_json::Value, model: &str) -> bool {
-    let bare = |s: &str| s.strip_prefix("models/").unwrap_or(s).to_string();
-    let want = bare(model.trim());
-    !want.is_empty()
-        && list["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m["id"].as_str())
-            .any(|id| bare(id) == want)
+/// Whether `model` is in an OpenAI-style list. Gemini lists "models/<name>"
+/// but takes the bare name, so either form matches either form.
+fn is_listed(list: &Value, model: &str) -> bool {
+    let bare = |s: &str| s.trim().trim_start_matches("models/").to_string();
+    let want = bare(model);
+    !want.is_empty() && list["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).any(|id| bare(id) == want)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::fake;
     use serde_json::json;
 
     #[test]
-    fn models_url_replaces_operation_path() {
-        assert_eq!(
-            models_url("https://api.groq.com/openai/v1/chat/completions", "/chat/completions"),
-            "https://api.groq.com/openai/v1/models"
-        );
-        assert_eq!(
-            models_url(
-                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                "/chat/completions"
-            ),
-            "https://generativelanguage.googleapis.com/v1beta/openai/models"
-        );
-        assert_eq!(
-            models_url("http://localhost:8000/v1/audio/transcriptions/", "/audio/transcriptions"),
-            "http://localhost:8000/v1/models"
-        );
-        assert_eq!(models_url("http://localhost:8000/v1", "/audio/transcriptions"), "http://localhost:8000/v1/models");
+    fn models_match_with_and_without_geminis_prefix() {
+        let gemini = json!({"data": [{"id": "models/gemini-3-flash-preview"}]});
+        assert!(is_listed(&gemini, "gemini-3-flash-preview"));
+        assert!(is_listed(&gemini, "models/gemini-3-flash-preview"));
+        assert!(!is_listed(&gemini, "gemini-2.5-pro"));
+        assert!(!is_listed(&gemini, ""));
+        assert!(!is_listed(&Value::Null, "m"));
     }
 
-    #[test]
-    fn model_listed_accepts_gemini_prefix_either_way() {
-        let gemini = json!({"data": [{"id": "models/gemini-3-flash-preview"}]});
-        assert!(model_listed(&gemini, "gemini-3-flash-preview"));
-        assert!(model_listed(&gemini, "models/gemini-3-flash-preview"));
-        assert!(!model_listed(&gemini, "gemini-2.5-pro"));
-
-        let groq = json!({"data": [{"id": "whisper-large-v3-turbo"}, {"id": "llama-3.3-70b-versatile"}]});
-        assert!(model_listed(&groq, "whisper-large-v3-turbo"));
-        assert!(model_listed(&groq, "models/whisper-large-v3-turbo"));
-        assert!(!model_listed(&groq, "whisper-large-v3"));
-        assert!(!model_listed(&groq, ""));
-        assert!(!model_listed(&serde_json::Value::Null, "whisper-large-v3-turbo"));
+    #[tokio::test]
+    async fn each_provider_in_use_is_reported() {
+        let (url, mut seen) = fake::serve(vec![(404, "{}".into())]).await;
+        let mut cfg = Config::default();
+        cfg.transcription.provider = "custom".into();
+        cfg.transcription.fallback = "groq".into();
+        cfg.polish.enabled = true;
+        cfg.polish.provider = "gone".into();
+        cfg.providers.get_mut("custom").unwrap().url = format!("{url}/v1");
+        let checks = test_all(&reqwest::Client::new(), &cfg, Some("line 1".into())).await;
+        let short: Vec<_> = checks.iter().map(|c| (c.name.as_str(), c.ok)).collect();
+        assert_eq!(short, [("Settings file", false), ("Transcription (Custom endpoint)", true), ("Fallback (Groq)", false), ("Polishing", false)]);
+        assert_eq!(checks[2].detail, "no API key");
+        let head = seen.recv().await.unwrap().head;
+        assert!(head.starts_with("GET /v1/models ") && !head.to_lowercase().contains("authorization"));
     }
 }
