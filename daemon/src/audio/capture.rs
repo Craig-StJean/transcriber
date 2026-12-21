@@ -1,0 +1,149 @@
+//! The real microphone.
+//!
+//! The default device is opened through ALSA, which PipeWire and PulseAudio
+//! both provide and which follows the desktop's own choice. ALSA can't name
+//! individual microphones behind those servers, so a chosen one is opened
+//! through the PulseAudio protocol, which PipeWire also speaks.
+
+use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{Error, ErrorKind, FromSample, HostId, Sample, SampleFormat, SizedSample};
+
+use super::resample::Resampler;
+use super::{Feed, Microphone, Opened};
+
+const OPEN_TIMEOUT: Duration = Duration::from_secs(4);
+
+pub struct SystemMicrophone;
+
+impl Microphone for SystemMicrophone {
+    fn open(&self, wanted: Option<&str>, rate: u32, feed: Feed) -> Result<Opened, String> {
+        let mut warning = None;
+        if let Some(name) = wanted {
+            match open_named(name, rate, &feed) {
+                Ok(stream) => return Ok(Opened { stream: Box::new(stream), warning: None }),
+                Err(e) => {
+                    tracing::warn!("microphone \"{name}\" is not usable ({e}); using the default one");
+                    warning = Some(format!("The microphone \"{name}\" isn't available. Recording from the default one."));
+                }
+            }
+        }
+        let stream = open_default(rate, &feed)?;
+        Ok(Opened { stream: Box::new(stream), warning })
+    }
+
+    fn list(&self) -> Result<Vec<String>, String> {
+        Ok(microphones()?.into_iter().map(|(name, _)| name).collect())
+    }
+}
+
+fn open_default(rate: u32, feed: &Feed) -> Result<cpal::Stream, String> {
+    let mut problem = "no microphone found".to_string();
+    for id in [HostId::Alsa, HostId::PulseAudio] {
+        let Ok(host) = cpal::host_from_id(id) else { continue };
+        let Some(device) = host.default_input_device() else { continue };
+        match start(&device, rate, feed) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                tracing::info!("default microphone via {id:?}: {e}");
+                problem = e;
+            }
+        }
+    }
+    Err(problem)
+}
+
+fn open_named(name: &str, rate: u32, feed: &Feed) -> Result<cpal::Stream, String> {
+    let (_, device) = microphones()?
+        .into_iter()
+        .find(|(label, d)| label == name || d.id().is_ok_and(|id| id.id() == name))
+        .ok_or("not connected")?;
+    start(&device, rate, feed)
+}
+
+/// Every microphone with the name it goes by. Names are the readable ones the
+/// desktop shows; twins get their technical name added.
+fn microphones() -> Result<Vec<(String, cpal::Device)>, String> {
+    let host = cpal::host_from_id(HostId::PulseAudio)
+        .or_else(|_| cpal::host_from_id(HostId::Alsa))
+        .map_err(|e| e.to_string())?;
+    let mut found: Vec<(String, String, cpal::Device)> = Vec::new();
+    for device in host.input_devices().map_err(|e| e.to_string())? {
+        let Ok(id) = device.id() else { continue };
+        // What the speakers play, offered as a source.
+        let id = id.id().to_string();
+        if id.ends_with(".monitor") {
+            continue;
+        }
+        let name = device.description().map(|d| d.name().trim().to_string()).unwrap_or_default();
+        found.push((if name.is_empty() { id.clone() } else { name }, id, device));
+    }
+    let names: Vec<String> = found.iter().map(|(n, _, _)| n.clone()).collect();
+    let twin = |n: &String| names.iter().filter(|m| *m == n).count() > 1;
+    Ok(found.into_iter().map(|(n, id, d)| (if twin(&n) { format!("{n} ({id})") } else { n }, d)).collect())
+}
+
+/// Start a stream of mono samples at `rate`.
+///
+/// Asks for exactly that first, which the sound servers convert for us. Bare
+/// ALSA devices don't, so fall back to the device's own format and convert
+/// here.
+fn start(device: &cpal::Device, rate: u32, feed: &Feed) -> Result<cpal::Stream, String> {
+    let wanted = cpal::StreamConfig { channels: 1, sample_rate: rate, buffer_size: cpal::BufferSize::Default };
+    let to = feed.clone();
+    let stream = device
+        .build_input_stream(wanted, move |data: &[f32], _| to.audio(data.to_vec()), on_error(feed), Some(OPEN_TIMEOUT))
+        .or_else(|e| {
+            tracing::info!("no mono {rate} Hz from the microphone ({e}); converting from its own format");
+            start_converting(device, rate, feed)
+        })
+        .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    let name = device.description().map(|d| d.name().to_string()).unwrap_or_default();
+    tracing::info!("recording from \"{name}\"");
+    Ok(stream)
+}
+
+fn start_converting(device: &cpal::Device, rate: u32, feed: &Feed) -> Result<cpal::Stream, Error> {
+    let own    = device.default_input_config()?;
+    let config = own.config();
+    match own.sample_format() {
+        SampleFormat::F32 => convert::<f32>(device, config, rate, feed),
+        SampleFormat::I16 => convert::<i16>(device, config, rate, feed),
+        SampleFormat::I32 => convert::<i32>(device, config, rate, feed),
+        SampleFormat::U16 => convert::<u16>(device, config, rate, feed),
+        other => Err(Error::with_message(ErrorKind::UnsupportedConfig, format!("unsupported sample format {other:?}"))),
+    }
+}
+
+fn convert<T>(device: &cpal::Device, config: cpal::StreamConfig, rate: u32, feed: &Feed) -> Result<cpal::Stream, Error>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let channels = usize::from(config.channels.max(1));
+    let mut resampler = Resampler::new(config.sample_rate, rate);
+    let to = feed.clone();
+    device.build_input_stream(
+        config,
+        move |data: &[T], _| {
+            let mono: Vec<f32> = data
+                .chunks(channels)
+                .map(|frame| frame.iter().map(|&s| f32::from_sample(s)).sum::<f32>() / frame.len() as f32)
+                .collect();
+            to.audio(resampler.process(&mono));
+        },
+        on_error(feed),
+        Some(OPEN_TIMEOUT),
+    )
+}
+
+fn on_error(feed: &Feed) -> impl FnMut(Error) + Send + 'static {
+    let feed = feed.clone();
+    move |e| match e.kind() {
+        // The stream carries on after these.
+        ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged => tracing::debug!("microphone: {e}"),
+        _ => feed.lost(e.to_string()),
+    }
+}
