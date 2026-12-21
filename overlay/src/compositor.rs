@@ -40,7 +40,17 @@ pub enum Start {
 
 pub fn capture(desk: Option<&dyn Compositor>) -> Start {
     let Some(desk) = desk else { return Start::Unknown };
-    match desk.focused() {
+    let mut focused = desk.focused();
+    // Focus may be on its way: a message or menu that had the keyboard is just
+    // closing, for one.
+    for _ in 0..5 {
+        if !matches!(focused, Ok(None)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        focused = desk.focused();
+    }
+    match focused {
         Ok(Some(w)) => Start::Window(w),
         Ok(None)    => Start::NoWindow,
         Err(e)      => {

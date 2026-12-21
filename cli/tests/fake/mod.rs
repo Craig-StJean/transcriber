@@ -185,7 +185,9 @@ impl Daemon {
     }
 }
 
-#[interface(name = "org.transcriber.Daemon")]
+// Not a task per call, zbus's default: calls queued while the daemon was being
+// started would run in any order, and a Stop overtake the Start before it.
+#[interface(name = "org.transcriber.Daemon", spawn = false)]
 impl Daemon {
     async fn toggle(&self, #[zbus(signal_emitter)] to: SignalEmitter<'_>) -> fdo::Result<()> {
         self.called("Toggle");
