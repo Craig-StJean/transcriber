@@ -1,19 +1,28 @@
-/* ── Transcriber overlay ───────────────────────────────────────────── */
-
 .transcriber-overlay {
     background-color: rgba(18, 18, 18, 0.88);
     border-radius: 14px;
     padding: 10px 22px;
+    spacing: 12px;
     border: 1px solid rgba(255, 255, 255, 0.12);
     /* Subtle drop shadow for legibility over any background */
     box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5);
 }
 
-.transcriber-label {
+.transcriber-label,
+.transcriber-clock {
     color: #ffffff;
     font-size: 15px;
     font-weight: bold;
     text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+}
+
+.transcriber-label {
+    max-width: 480px;
+}
+
+.transcriber-clock {
+    /* So the pill doesn't jitter as the digits change */
+    font-feature-settings: "tnum";
 }
 
 .transcriber-bars {

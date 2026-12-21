@@ -1,644 +1,426 @@
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
-import Gio from 'gi://Gio';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
-import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {
-    BUS_NAME, OBJECT_PATH, INTERFACE,
-    callDaemon, getCurrentState, isCancelledError,
-} from './dbus.js';
+import { DaemonClient, errorName, isCancelled } from './dbus.js';
+import { remaining } from './delivery.js';
+import { HoldKey } from './hold.js';
 import { RecordingOverlay } from './overlay.js';
+import { MODIFIER_MASKS, Paster, currentModifiers } from './paster.js';
+import { Scope, ScopeClosed } from './scope.js';
+import {
+    BUSY_LABELS, OUTDATED, accelLabel, accelModifiers, callErrorText, deliveryText, discardText, errorText, isBusy,
+    readingTime,
+} from './text.js';
 
-// States in which a recording/transcription is in flight — the only time the
-// cancel shortcut is grabbed, so Escape isn't stolen from apps otherwise.
-const ACTIVE_STATES = new Set(['Recording', 'Transcribing', 'PostProcessing', 'Streaming']);
-// States from which the toggle hotkey starts a new recording.
-const IDLE_STATES = new Set(['Idle', 'Done', 'Error']);
+const MODIFIER_POLL_MS = 30;
 
-const MODIFIER_POLL_MS  = 30;
-const REPASTE_WAIT_MS   = 2000;
-const ERROR_DISPLAY_MS  = 4000;
-const ERROR_MAX_CHARS   = 90;
+/** Until a text event has told us the user's settings, for re-pasting. */
+const DEFAULT_PLAN = {
+    mode: 'paste', to_start_window: false, restore_clipboard: true, type_newlines: false, shift_paste_apps: [],
+};
 
-const SHIFT_PASTE_APPS = new Set([
-    'alacritty', 'antigravity', 'code', 'cursor', 'gnome-terminal',
-    'urxvt', 'vscodium', 'windsurf', 'xterm', 'com.mitchellh.ghostty',
-    'deepin-terminal', 'dev.warp.warp', 'dev.zed.zed', 'foot', 'ghostty',
-    'gnome-terminal-server', 'guake', 'io.elementary.terminal', 'kgx',
-    'kitty', 'konsole', 'lxterminal', 'mate-terminal', 'org.gnome.console',
-    'org.gnome.ptyxis', 'org.wezfurlong.wezterm', 'tabby', 'terminator',
-    'tilda', 'tilix', 'xfce4-terminal', 'yakuake', 'zed',
-]);
-
-const M = Clutter.ModifierType;
-const ANY_MODIFIER = M.SHIFT_MASK | M.CONTROL_MASK | M.MOD1_MASK | M.MOD4_MASK |
-    M.SUPER_MASK | M.HYPER_MASK | M.META_MASK;
-
-/**
- * Parse the modifier part of a GTK-style accelerator ("<Super>apostrophe")
- * into a list of Clutter modifier masks, one per required modifier.
- */
-function accelModifierGroups(accel) {
-    const groups = [];
-    for (const [, name] of (accel ?? '').matchAll(/<([^>]+)>/g)) {
-        switch (name.toLowerCase()) {
-        case 'super':   groups.push(M.SUPER_MASK | M.MOD4_MASK); break;
-        case 'control':
-        case 'ctrl':
-        case 'primary': groups.push(M.CONTROL_MASK); break;
-        case 'shift':   groups.push(M.SHIFT_MASK); break;
-        case 'alt':
-        case 'mod1':    groups.push(M.MOD1_MASK); break;
-        case 'meta':    groups.push(M.META_MASK | M.MOD1_MASK); break;
-        case 'hyper':   groups.push(M.HYPER_MASK); break;
-        }
+/** One recording, from the first event about it until its text is delivered. */
+class Session {
+    constructor(id) {
+        this.id      = id;
+        this.state   = 'Idle';
+        this.start   = null;    // the window it was started in
+        this.chunk   = '';      // live text so far
+        this.live    = { typed: '', broken: false };
+        this.liveEnd = false;   // no more live typing
+        this.typing  = false;
+        this.final   = false;   // the final text has arrived
+        this.error   = '';
+        this.discard = null;
     }
-    return groups;
-}
-
-function currentModifiers() {
-    const [, , mods] = global.get_pointer();
-    return mods;
-}
-
-function summarizeError(message) {
-    // Strip the "GDBus.Error:org.foo.Bar: " prefix from remote DBus errors.
-    let s = (message ?? '').split('\n')[0].replace(/^GDBus\.Error:\S+:\s*/, '').trim();
-    if (!s) return 'Error — check logs';
-    if (s.length > ERROR_MAX_CHARS)
-        s = `${s.slice(0, ERROR_MAX_CHARS - 1).trimEnd()}…`;
-    return s;
 }
 
 export default class TranscriberExtension extends Extension {
 
     enable() {
-        this._settings          = this.getSettings();
-        this._overlay           = new RecordingOverlay();
-        this._cancellable       = new Gio.Cancellable();
-        this._signalIds         = [];
-        this._watchId           = 0;
-        this._nameOwner         = null;
-        this._daemonState       = 'Idle';
-        this._starting          = false;   // StartRecording in flight (maybe activating daemon)
-        this._streamTyped       = '';      // text typed via chunks this session
-        this._typedViaChunks    = false;
-        this._streamMismatch    = false;   // final text didn't extend the typed chunks
-        this._discardReason     = null;    // SessionDiscarded reason, consumed on Idle
-        this._lastTranscription = '';
-        this._lastError         = null;
-        this._cancelled         = false;
-        this._cancelBound       = false;
-        this._overlayTimeoutId  = 0;
-        this._repasteWaitId     = 0;
-        this._pttWatchId        = 0;
-        this._pttAwaitingStart  = false;
-        this._pttStopPending    = false;
+        this._settings    = this.getSettings();
+        this._scope       = new Scope();
+        this._overlay     = new RecordingOverlay(this._scope, this._settings);
+        this._paster      = new Paster(this._scope);
+        this._hold        = new HoldKey();
+        this._session     = new Session(0);
+        this._plan        = DEFAULT_PLAN;
+        this._deliveries  = Promise.resolve();
+        this._toggling    = false;
+        this._tapped      = false;
+        this._holdStart   = null;
+        this._holdPollId  = 0;
+        this._cancelBound = false;
 
+        this._separatePushToTalk();
         this._bindShortcuts();
-        this._watchDaemon();
+        this._client = new DaemonClient({
+            onEvent:     (id, event) => this._onEvent(id, event),
+            onLevel:     level => this._overlay.setLevel(level),
+            onConnected: state => this._onConnected(state),
+            onGone:      () => this._onGone(),
+        });
     }
 
     disable() {
-        this._cancellable.cancel();
+        // Also runs when the screen locks. With the overlay and hotkeys gone,
+        // the microphone must not stay open; the text ends up in the history.
+        if (this._session.state === 'Recording')
+            this._client.post('StopRecording');
+
+        this._session.liveEnd = true;
         this._unbindShortcuts();
-        this._unwatchDaemon();
-        this._disconnectSignals();
-        this._clearOverlayTimeout();
-        this._stopPttWatch();
-        if (this._repasteWaitId) {
-            GLib.source_remove(this._repasteWaitId);
-            this._repasteWaitId = 0;
-        }
+        this._client.destroy();
+        this._paster.destroy();
         this._overlay.destroy();
+        this._scope.close();
 
-        this._overlay           = null;
-        this._cancellable       = null;
-        this._settings          = null;
-        this._nameOwner         = null;
-        this._daemonState       = 'Idle';
-        this._streamTyped       = '';
-        this._lastTranscription = '';
-        this._lastError         = null;
+        this._client     = null;
+        this._paster     = null;
+        this._overlay    = null;
+        this._scope      = null;
+        this._session    = null;
+        this._hold       = null;
+        this._holdStart  = null;
+        this._plan       = null;
+        this._deliveries = null;
+        this._settings   = null;
     }
 
-    // ── Daemon connection management ─────────────────────────────────────────
+    // ── Following the daemon ─────────────────────────────────────────────────
 
-    _watchDaemon() {
-        this._watchId = Gio.bus_watch_name(
-            Gio.BusType.SESSION,
-            BUS_NAME,
-            Gio.BusNameWatcherFlags.NONE,
-            (_conn, _name, owner) => this._onDaemonAppeared(owner),
-            () => this._onDaemonGone(),
-        );
+    /** The daemon was already running, perhaps in the middle of something. */
+    _onConnected(state) {
+        if (isBusy(state)) this._showBusy(state, null);
+        this._session.state = state;
+        this._bindCancel(isBusy(state));
     }
 
-    _unwatchDaemon() {
-        if (this._watchId) {
-            Gio.bus_unwatch_name(this._watchId);
-            this._watchId = 0;
+    _onGone() {
+        const wasBusy = isBusy(this._session.state);
+        this._endHold();
+        this._replaceSession(0);
+        this._bindCancel(false);
+        if (wasBusy)
+            this._flash('Transcriber stopped. What you recorded so far is kept.');
+    }
+
+    _replaceSession(id) {
+        const old = this._session;
+        old.liveEnd = true;
+        // A delivery under way still needs the window, and lets go of it itself.
+        if (old.start && !old.final) this._paster.untrack(old.start);
+        this._session = new Session(id);
+    }
+
+    _onEvent(id, event) {
+        // Ids only grow while a daemon runs, so a lower one is a late event.
+        if (id < this._session.id) return;
+        if (id > this._session.id) this._replaceSession(id);
+        const session = this._session;
+
+        switch (event.kind) {
+        case 'state':
+            this._onState(session, event.state);
+            break;
+        case 'chunk':
+            if (session.final || typeof event.text !== 'string') break;
+            session.chunk = event.text;
+            this._typeLive(session).catch(e => this._logUnlessClosed('live typing', e));
+            break;
+        case 'text':
+            if (session.final) break;
+            session.final = session.liveEnd = true;
+            this._plan = { ...DEFAULT_PLAN, ...event };
+            this._deliveries = this._deliveries
+                .then(() => this._deliver(session, event.text, this._plan))
+                .catch(e => this._logUnlessClosed('delivery', e));
+            break;
+        case 'error':
+            session.error = event.message;
+            break;
+        case 'discarded':
+            session.discard = event;
+            break;
         }
     }
 
-    _onDaemonAppeared(owner) {
-        if (!this._settings || owner === this._nameOwner) return;
-        this._disconnectSignals();
-        this._nameOwner = owner;
-        this._connectSignals(owner);
-        console.log(`Transcriber: connected to daemon (${owner})`);
-        this._syncState(true);
+    _onState(session, state) {
+        const previous = session.state;
+        session.state = state;
+        this._bindCancel(isBusy(state));
+        if (previous === 'Recording' && state !== 'Recording') this._endHold();
+
+        if (isBusy(state)) {
+            // Recovering an old recording starts in Transcribing.
+            if (!isBusy(previous) && !session.start)
+                session.start = this._paster.trackFocused();
+            if (state === 'Recording' && previous !== 'Recording') {
+                this._send('SetSessionApp', [session.id, session.start?.app ?? '']);
+                this._showBusy(state, GLib.get_monotonic_time());
+            } else {
+                this._showBusy(state, null);
+            }
+            return;
+        }
+
+        session.liveEnd = true;
+        if (session.start && !session.final) {
+            this._paster.untrack(session.start);
+            session.start = null;
+        }
+        if (state === 'Error')
+            this._flash(errorText(session.error));
+        else if (session.discard)
+            this._showDiscarded(session.discard);
+        else if (isBusy(previous) && !session.final)
+            this._overlay.hide();
+        // After the text, "Done" adds nothing: the delivery says how it went.
     }
 
-    _onDaemonGone() {
-        if (!this._settings) return;
-        const wasConnected = this._nameOwner !== null;
-        this._disconnectSignals();
-        this._nameOwner = null;
-        // While we're DBus-activating the daemon, the name is expected to be
-        // unowned — don't tear down the "Starting daemon…" overlay.
-        if (this._starting && !wasConnected) return;
-        if (wasConnected) console.log('Transcriber: daemon disappeared');
-        this._daemonState = 'Idle';
-        this._resetTransient();
-        this._overlay.destroy();
+    _showBusy(state, startedAt) {
+        if (state === 'Recording') this._overlay.recording(startedAt);
+        else                       this._overlay.status(BUSY_LABELS[state]);
     }
 
-    /** Clear per-session timers, grabs and flags (not settings/last text). */
-    _resetTransient() {
-        this._clearOverlayTimeout();
-        this._stopPttWatch();
-        this._setCancelBinding(false);
-        this._pttAwaitingStart = false;
-        this._pttStopPending   = false;
-        this._streamTyped      = '';
-        this._typedViaChunks   = false;
-        this._streamMismatch   = false;
-        this._discardReason    = null;
-        this._lastError        = null;
-        this._cancelled        = false;
+    _showDiscarded(discard) {
+        const tapped = this._tapped;
+        this._tapped = false;
+        if (tapped && discard.reason === 'cancelled')
+            this._flash('Hold the shortcut down while you speak');
+        else
+            this._flash(discardText(discard.reason, discard.recoverable,
+                accelLabel(this._settings.get_strv('recover-last')[0])));
+    }
+
+    _flash(message) {
+        this._overlay.flash(message, readingTime(message));
+    }
+
+    /** Say something unless that would cover up a session in progress. */
+    _flashIfIdle(message) {
+        if (!isBusy(this._session.state)) this._flash(message);
+    }
+
+    // ── Delivery ─────────────────────────────────────────────────────────────
+
+    /** Type live text as it comes in, always catching up to the latest. */
+    async _typeLive(session) {
+        if (session.typing) return;
+        session.typing = true;
+        try {
+            while (!session.liveEnd) {
+                const text  = session.chunk;
+                const delta = remaining(session.live.typed, text);
+                if (delta === '') return;
+                // The rest is left to the final text, which may be able to paste it.
+                if (delta === null) {
+                    session.liveEnd = true;
+                    return;
+                }
+                await this._scope.until(() => session.liveEnd || this._paster.readyForLive(session.start));
+                if (session.liveEnd || text !== session.chunk) continue;
+                if (await this._paster.typeLive(session.start, delta))
+                    session.live.typed = text;
+                else
+                    session.liveEnd = true;
+            }
+        } catch (e) {
+            // Some of it may be in the window, but not how much.
+            session.live.broken = session.liveEnd = true;
+            throw e;
+        } finally {
+            session.typing = false;
+        }
+    }
+
+    async _deliver(session, text, plan) {
+        if (!this._scope) return;
+        await this._scope.until(() => !session.typing);
+        const { outcome, why } = await this._paster.deliver(text, plan, session.start, session.live);
+        if (!this._client) return;
+        if (session.start) this._paster.untrack(session.start);
+        this._send('ReportDelivery', [session.id, outcome, why]);
+        if (this._session === session || !isBusy(this._session.state))
+            this._flash(deliveryText(outcome, why));
+    }
+
+    async _repasteLast() {
+        const [text] = await this._client.call('LastText', [], { autoStart: true });
+        if (!text) {
+            this._flashIfIdle('There is no text to paste yet');
+            return;
+        }
+        // Asking to paste again means into the window at hand, also for
+        // someone who otherwise only has the text copied.
+        const plan = {
+            ...this._plan, to_start_window: false, mode: this._plan.mode === 'type' ? 'type' : 'paste',
+        };
+        const { outcome, why } = await this._paster.deliver(text, plan, null);
+        if (!this._client) return;
+        this._flashIfIdle(deliveryText(outcome, why));
+    }
+
+    // ── Calls ────────────────────────────────────────────────────────────────
+
+    /** Call without telling the user if it fails. Never starts the daemon. */
+    _send(method, args = []) {
+        return this._client.call(method, args).catch(e => {
+            if (!isCancelled(e)) console.warn(`Transcriber: ${method} failed: ${e.message}`);
+        });
     }
 
     /**
-     * Fetch CurrentState and apply it if it differs from what we believe —
-     * covers signals emitted before our subscription was in place (e.g. the
-     * first StateChanged after DBus activation).
+     * Do what a hotkey asks for, starting the daemon if need be.
+     *
+     * @returns {Promise<boolean>} whether it worked; if not, the user was told
      */
-    _syncState(onConnect = false) {
-        getCurrentState(this._cancellable).then(state => {
-            if (!this._settings || !this._nameOwner) return;
-            if (!state || state === this._daemonState) return;
-            // On (re)connect, a stale terminal state (e.g. an old Done) is
-            // adopted silently rather than flashing "✓ Copied!" at login.
-            if (onConnect && !this._starting && !ACTIVE_STATES.has(state))
-                this._daemonState = state;
-            else
-                this._onStateChanged(state);
-        }).catch(e => {
-            if (!isCancelledError(e))
-                console.warn('Transcriber: could not read CurrentState:', e.message);
-        });
-    }
-
-    // ── DBus signal handling ─────────────────────────────────────────────────
-
-    _connectSignals(owner) {
-        const bus   = Gio.DBus.session;
-        const flags = Gio.DBusSignalFlags.NONE;
-        // Subscribing with the daemon's *unique* name means only the process
-        // that actually owns org.transcriber.Daemon can drive us — another
-        // client can't emit a spoofed TranscriptionReady and get text typed.
-        const sub = (name, handler) => bus.signal_subscribe(
-            owner, INTERFACE, name, OBJECT_PATH, null, flags,
-            (_c, _s, _p, _i, _n, params) => {
-                if (!this._settings) return;
-                try {
-                    handler(params);
-                } catch (e) {
-                    console.error(`Transcriber: ${name} handler failed:`, e.message);
-                }
-            });
-
-        this._signalIds.push(
-            sub('StateChanged', p =>
-                this._onStateChanged(p.get_child_value(0).get_string()[0])),
-            sub('AudioLevel', p =>
-                this._overlay.setLevel(p.get_child_value(0).get_double())),
-            sub('ErrorOccurred', p => {
-                this._lastError = p.get_child_value(0).get_string()[0];
-            }),
-            // Emitted right before StateChanged("Idle") when a session ends
-            // without text; the Idle handler shows the matching message.
-            sub('SessionDiscarded', p => {
-                this._discardReason = p.get_child_value(0).get_string()[0];
-            }),
-            sub('TranscriptionReady', p =>
-                this._onTranscriptionReady(p.get_child_value(0).get_string()[0])),
-            sub('TranscriptionChunk', p =>
-                this._onTranscriptionChunk(p.get_child_value(0).get_string()[0])),
-        );
-    }
-
-    _disconnectSignals() {
-        const bus = Gio.DBus.session;
-        this._signalIds.forEach(id => bus.signal_unsubscribe(id));
-        this._signalIds = [];
-    }
-
-    _onTranscriptionReady(text) {
-        if (this._cancelled) return;
-        console.log(`Transcriber: TranscriptionReady (${text.length} chars)`);
-        if (text) this._lastTranscription = text;
-
-        if (this._typedViaChunks) {
-            // Streaming: the chunks already typed a prefix. Type only what
-            // extends it; never retype text that's already in the window.
-            if (text.startsWith(this._streamTyped)) {
-                const rest = text.slice(this._streamTyped.length);
-                if (rest) this._directInject(rest);
-                this._streamTyped = text;
-            } else {
-                console.warn(`Transcriber: final text (${text.length} chars) does not extend ` +
-                    `the ${this._streamTyped.length} chars already typed — copying instead`);
-                St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
-                this._streamMismatch = true;
-            }
-        } else if (this._settings.get_boolean('direct-injection')) {
-            this._directInject(text);
-        } else {
-            St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
-            if (this._settings.get_boolean('auto-paste'))
-                this._autoPaste();
+    async _request(method) {
+        if (this._client.outdated) {
+            this._tellOutdated();
+            return false;
+        }
+        if (!this._client.running)
+            this._overlay.status('Starting…');
+        try {
+            await this._client.call(method, [], { autoStart: true });
+            return true;
+        } catch (e) {
+            if (isCancelled(e)) return false;
+            const message = callErrorText(errorName(e), e.message);
+            console.warn(`Transcriber: ${method} failed: ${e.message}`);
+            if (message === OUTDATED) this._tellOutdated();
+            else                      this._flashIfIdle(message);
+            return false;
         }
     }
 
-    _onTranscriptionChunk(text) {
-        if (this._cancelled) return;
-        // Chunks after the session has ended (cancel, Done) are stale.
-        if (this._daemonState !== 'Recording' && this._daemonState !== 'Streaming') return;
-        // Chunks are cumulative: type only the suffix beyond what was typed.
-        if (!text.startsWith(this._streamTyped)) {
-            console.warn(`Transcriber: stream chunk (${text.length} chars) does not extend ` +
-                `the ${this._streamTyped.length} chars already typed — not typing it`);
+    _tellOutdated() {
+        this._overlay.hide();
+        Main.notifyError('Transcriber needs a restart', OUTDATED);
+    }
+
+    _logUnlessClosed(what, e) {
+        if (!(e instanceof ScopeClosed) && !isCancelled(e))
+            console.error(`Transcriber: ${what} failed: ${e.message}\n${e.stack}`);
+    }
+
+    // ── Hotkeys ──────────────────────────────────────────────────────────────
+
+    _onToggle() {
+        // Pressing again while the daemon starts up is impatience, and would
+        // stop the recording the first press is about to start.
+        if (this._toggling && !isBusy(this._session.state)) return;
+        this._toggling = true;
+        this._request('Toggle').finally(() => {
+            this._toggling = false;
+        });
+    }
+
+    _onCancel() {
+        this._send('Cancel');
+    }
+
+    _onRecover() {
+        this._request('RecoverLast');
+    }
+
+    _onRepaste() {
+        this._repasteLast().catch(e => {
+            if (e instanceof ScopeClosed || isCancelled(e)) return;
+            console.warn(`Transcriber: pasting again failed: ${e.message}`);
+            const message = callErrorText(errorName(e), e.message);
+            if (message === OUTDATED) this._tellOutdated();
+            else                      this._flashIfIdle(message);
+        });
+    }
+
+    // Mutter reports the release only if the modifiers are still the ones of
+    // the shortcut. Letting go of a modifier first is caught by polling.
+    _onPushToTalk() {
+        const now     = GLib.get_monotonic_time() / 1000;
+        const release = Clutter.get_current_event()?.type() === Clutter.EventType.KEY_RELEASE;
+        if (release) {
+            this._holdAction(this._hold.release(now));
             return;
         }
-        const delta = text.slice(this._streamTyped.length);
-        if (!delta) return;
-        this._directInject(delta);
-        this._streamTyped    = text;
-        this._typedViaChunks = true;
-    }
-
-    _onStateChanged(state) {
-        const prev = this._daemonState;
-        this._daemonState = state;
-        this._starting = false;
-
-        // Any pending fade from a previous Done/Error/Cancel must not touch the
-        // overlay for this new state.
-        this._clearOverlayTimeout();
-        this._setCancelBinding(ACTIVE_STATES.has(state));
-
-        // Leaving Recording (stop, VAD, cancel, error) ends any push-to-talk
-        // session. Don't clear on other transitions: an unrelated Done→Idle
-        // arriving between the key press and Recording must not orphan it.
-        if ((prev === 'Recording' && state !== 'Recording') || state === 'Error') {
-            this._stopPttWatch();
-            this._pttAwaitingStart = false;
-            this._pttStopPending   = false;
+        if (this._hold.press(now) === 'stop') {
+            this._holdAction('stop');
+            return;
         }
 
-        switch (state) {
-        case 'Recording':
-            this._cancelled      = false;
-            this._streamTyped    = '';
-            this._typedViaChunks = false;
-            this._streamMismatch = false;
-            this._discardReason  = null;
-            this._lastError      = null;
-            this._overlay.show();
-            if (this._pttAwaitingStart) {
-                this._pttAwaitingStart = false;
-                if (this._pttStopPending) {
-                    // Key was released before the daemon started recording.
-                    this._pttStopPending = false;
-                    this._stopPttWatch();
-                    this._callDaemon('StopRecording');
-                }
-            }
-            break;
-        case 'Transcribing':
-            this._showStatus('Transcribing…');
-            break;
-        case 'PostProcessing':
-            this._showStatus('Polishing…');
-            break;
-        case 'Streaming':
-            this._showStatus('Finalizing…');
-            break;
-        case 'Done': {
-            if (this._cancelled) {
-                this._flash('Cancelled', 700);
-                break;
-            }
-            if (this._streamMismatch) {
-                this._flash('Copied (stream mismatch)', 1500);
-                break;
-            }
-            const typed = this._settings.get_boolean('direct-injection') ||
-                this._typedViaChunks;
-            const label = typed ? '✓ Typed!'
-                : this._settings.get_boolean('auto-paste') ? '✓ Pasted!'
-                : '✓ Copied!';
-            this._flash(label, 800);
-            break;
-        }
-        case 'Error':
-            if (this._cancelled) {
-                this._flash('Cancelled', 700);
-            } else {
-                this._flash(`✗ ${summarizeError(this._lastError)}`, ERROR_DISPLAY_MS);
-            }
-            this._lastError = null;
-            break;
-        case 'Idle': {
-            // Only the daemon's SessionDiscarded says why a session ended
-            // without text; any other Idle (e.g. a daemon restart) just hides.
-            const reason = this._discardReason;
-            this._discardReason = null;
-            if (reason === 'cancelled') {
-                this._flash('Cancelled', 700);
-            } else if (reason === 'no-speech') {
-                this._flash('No speech detected', 1200);
-            } else {
-                if (reason !== null)
-                    console.warn(`Transcriber: unknown SessionDiscarded reason "${reason}"`);
-                this._overlay.fadeOut();
-            }
-            break;
-        }
-        }
-    }
-
-    _showStatus(text) {
-        this._overlay.setLevel(0);
-        this._overlay.update(text);
-    }
-
-    /** Show `text`, then fade the overlay out after `ms`. */
-    _flash(text, ms) {
-        this._overlay.update(text);
-        this._clearOverlayTimeout();
-        this._overlayTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
-            this._overlayTimeoutId = 0;
-            this._overlay?.fadeOut();
-            return GLib.SOURCE_REMOVE;
+        const groups = accelModifiers(this._settings.get_strv('push-to-talk-key')[0]).map(m => MODIFIER_MASKS[m]);
+        this._scope.clear(this._holdPollId);
+        this._holdPollId = groups.length === 0 ? 0 : this._scope.every(MODIFIER_POLL_MS, () => {
+            const held = currentModifiers();
+            if (groups.every(mask => held & mask)) return true;
+            this._holdPollId = 0;
+            this._holdAction(this._hold.release(GLib.get_monotonic_time() / 1000));
+            return false;
         });
+        // Busy with an earlier session: the key does nothing until pressed anew.
+        this._tapped    = false;
+        this._holdStart = isBusy(this._session.state) ? Promise.resolve(false) : this._request('StartRecording');
     }
 
-    _clearOverlayTimeout() {
-        if (this._overlayTimeoutId) {
-            GLib.source_remove(this._overlayTimeoutId);
-            this._overlayTimeoutId = 0;
-        }
+    async _holdAction(action) {
+        this._scope.clear(this._holdPollId);
+        this._holdPollId = 0;
+        const start = this._holdStart;
+        if (!action || !start) return;
+        this._holdStart = null;
+        // The release may come before the daemon has started recording.
+        if (!await start || !this._client) return;
+        this._tapped = action === 'cancel';
+        this._send(action === 'cancel' ? 'Cancel' : 'StopRecording');
     }
 
-    // ── Daemon method calls ──────────────────────────────────────────────────
-
-    _callDaemon(method, opts) {
-        return callDaemon(method, this._cancellable, opts).then(() => true).catch(e => {
-            if (!isCancelledError(e))
-                console.error(`Transcriber: ${method} failed:`, e.message);
-            return isCancelledError(e) ? null : e;
-        });
+    /** The session ended some other way while the key was held. */
+    _endHold() {
+        this._scope.clear(this._holdPollId);
+        this._holdPollId = 0;
+        this._holdStart  = null;
+        this._hold.reset();
     }
-
-    _startRecording() {
-        this._starting = true;
-        if (!this._nameOwner) {
-            // Not on the bus yet: the call below DBus-activates the daemon.
-            this._clearOverlayTimeout();
-            this._overlay.update('Starting daemon…');
-        }
-        this._callDaemon('StartRecording').then(result => {
-            if (!this._settings || result === null) return;
-            this._starting = false;
-            if (result !== true) {
-                this._pttAwaitingStart = false;
-                this._stopPttWatch();
-                this._flash(`✗ ${summarizeError(result.message)}`, ERROR_DISPLAY_MS);
-                return;
-            }
-            // In case StateChanged(Recording) raced our signal subscription.
-            if (this._nameOwner && this._daemonState !== 'Recording')
-                this._syncState();
-        });
-    }
-
-    // ── Hotkey handlers ──────────────────────────────────────────────────────
-
-    _onToggleKey() {
-        const state = this._daemonState;
-        const idle  = IDLE_STATES.has(state) && !this._starting;
-
-        if (this._settings.get_boolean('push-to-talk')) {
-            if (!idle) {
-                // Normally the key release stops the recording; if no release
-                // watch is running (e.g. VAD/other client started it), a press
-                // while recording still stops it.
-                if (state === 'Recording' && !this._pttWatchId)
-                    this._callDaemon('StopRecording');
-                return;
-            }
-            const accel  = this._settings.get_strv('toggle-recording')[0];
-            const groups = accelModifierGroups(accel);
-            if (groups.length > 0) {
-                this._pttAwaitingStart = true;
-                this._pttStopPending   = false;
-                this._startPttWatch(groups);
-                this._startRecording();
-                return;
-            }
-            // No modifier to watch — fall through to toggle behaviour.
-            console.warn('Transcriber: push-to-talk needs a shortcut with a modifier; using toggle');
-        }
-
-        if (idle)
-            this._startRecording();
-        else if (state === 'Recording')
-            this._callDaemon('StopRecording');
-    }
-
-    _cancelRecording() {
-        if (!ACTIVE_STATES.has(this._daemonState)) return;
-        this._cancelled     = true;
-        this._stopPttWatch();
-        this._pttAwaitingStart = false;
-        this._pttStopPending   = false;
-        this._clearOverlayTimeout();
-        this._overlay.update('Cancelled');
-        this._callDaemon('Cancel', { autoStart: false }).then(result => {
-            if (this._settings && result !== true && result !== null)
-                this._cancelled = false;
-        });
-    }
-
-    _repasteLast() {
-        const text = this._lastTranscription;
-        if (!text) return;
-        // The repaste shortcut's own modifiers are still held when this fires;
-        // injecting now would turn "v" into e.g. Super+V. Wait for release.
-        if (this._repasteWaitId) GLib.source_remove(this._repasteWaitId);
-        const deadline = GLib.get_monotonic_time() + REPASTE_WAIT_MS * 1000;
-        this._repasteWaitId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, MODIFIER_POLL_MS, () => {
-            if ((currentModifiers() & ANY_MODIFIER) && GLib.get_monotonic_time() < deadline)
-                return GLib.SOURCE_CONTINUE;
-            this._repasteWaitId = 0;
-            if (this._settings.get_boolean('direct-injection')) {
-                this._directInject(text);
-            } else {
-                St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
-                this._autoPaste();
-            }
-            return GLib.SOURCE_REMOVE;
-        });
-    }
-
-    // ── Push-to-talk ─────────────────────────────────────────────────────────
-    //
-    // Mutter keybindings only fire on press, and key-release events for app
-    // windows never reach the stage. Instead, poll the seat's modifier state:
-    // once any modifier of the push-to-talk accelerator is let go, stop.
-
-    _startPttWatch(groups) {
-        this._stopPttWatch();
-        this._pttWatchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, MODIFIER_POLL_MS, () => {
-            const mods = currentModifiers();
-            if (groups.every(g => mods & g))
-                return GLib.SOURCE_CONTINUE;
-            this._pttWatchId = 0;
-            this._onPttRelease();
-            return GLib.SOURCE_REMOVE;
-        });
-    }
-
-    _stopPttWatch() {
-        if (this._pttWatchId) {
-            GLib.source_remove(this._pttWatchId);
-            this._pttWatchId = 0;
-        }
-    }
-
-    _onPttRelease() {
-        if (this._daemonState === 'Recording')
-            this._callDaemon('StopRecording');
-        else if (this._pttAwaitingStart)
-            this._pttStopPending = true;
-    }
-
-    // ── Text output ──────────────────────────────────────────────────────────
-
-    // Simulate a paste keypress into the currently focused window.
-    // Uses Ctrl+Shift+V for terminals, Ctrl+V everywhere else.
-    _autoPaste() {
-        try {
-            const win = global.display.focus_window;
-            const cls = win?.get_wm_class() ?? '';
-            const isTerminal = SHIFT_PASTE_APPS.has(cls);
-
-            // notify_keyval expects time in microseconds — use GLib.get_monotonic_time().
-            const seat = Clutter.get_default_backend().get_default_seat();
-            const vk   = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
-            let t = GLib.get_monotonic_time();
-
-            const PRESS   = Clutter.KeyState.PRESSED;
-            const RELEASE = Clutter.KeyState.RELEASED;
-            const vKeyval = isTerminal ? Clutter.KEY_V : Clutter.KEY_v;
-
-            vk.notify_keyval(t++, Clutter.KEY_Control_L, PRESS);
-            if (isTerminal) vk.notify_keyval(t++, Clutter.KEY_Shift_L, PRESS);
-            vk.notify_keyval(t++, vKeyval, PRESS);
-            vk.notify_keyval(t++, vKeyval, RELEASE);
-            if (isTerminal) vk.notify_keyval(t++, Clutter.KEY_Shift_L, RELEASE);
-            vk.notify_keyval(t++, Clutter.KEY_Control_L, RELEASE);
-        } catch (e) {
-            console.error('Transcriber: auto-paste failed:', e.message);
-        }
-    }
-
-    _directInject(text) {
-        try {
-            const seat = Clutter.get_default_backend().get_default_seat();
-            const vk = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
-            let t = GLib.get_monotonic_time();
-            const PRESS   = Clutter.KeyState.PRESSED;
-            const RELEASE = Clutter.KeyState.RELEASED;
-            for (const char of text) {
-                let ks;
-                if (char === '\n')      ks = Clutter.KEY_Return;
-                else if (char === '\t') ks = Clutter.KEY_Tab;
-                else {
-                    const cp = char.codePointAt(0);
-                    // Drop \r and other control characters; they have no
-                    // sensible keysym and would type garbage.
-                    if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) continue;
-                    // ASCII maps directly; everything else uses the
-                    // 0x01000000 | codepoint Unicode keysym convention.
-                    ks = cp < 0x7f ? cp : (0x01000000 | cp);
-                }
-                vk.notify_keyval(t++, ks, PRESS);
-                vk.notify_keyval(t++, ks, RELEASE);
-            }
-        } catch (e) {
-            console.error('Transcriber: direct inject failed:', e.message);
-        }
-    }
-
-    // ── Keybindings ──────────────────────────────────────────────────────────
 
     _bindShortcuts() {
-        Main.wm.addKeybinding(
-            'toggle-recording',
-            this._settings,
-            // Ignore autorepeat so holding the key (push-to-talk, or a slow
-            // release in toggle mode) doesn't start/stop repeatedly.
-            Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
-            Shell.ActionMode.ALL,
-            this._onToggleKey.bind(this),
-        );
-        Main.wm.addKeybinding(
-            'repaste-last',
-            this._settings,
-            Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
-            Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
-            this._repasteLast.bind(this),
-        );
+        const flags = Meta.KeyBindingFlags;
+        const bind  = (name, handler, extra = 0) => Main.wm.addKeybinding(
+            name, this._settings, flags.IGNORE_AUTOREPEAT | extra, Shell.ActionMode.ALL, handler);
+        bind('toggle-recording', () => this._onToggle());
+        bind('push-to-talk-key', () => this._onPushToTalk(), flags.TRIGGER_RELEASE);
+        bind('repaste-last',     () => this._onRepaste());
+        bind('recover-last',     () => this._onRecover());
     }
 
     _unbindShortcuts() {
-        Main.wm.removeKeybinding('toggle-recording');
-        Main.wm.removeKeybinding('repaste-last');
-        this._setCancelBinding(false);
+        for (const name of ['toggle-recording', 'push-to-talk-key', 'repaste-last', 'recover-last'])
+            Main.wm.removeKeybinding(name);
+        this._bindCancel(false);
     }
 
-    /** Grab the cancel shortcut only while something is in flight. */
-    _setCancelBinding(bound) {
+    /** Grab the cancel shortcut only while busy, so Escape keeps working elsewhere. */
+    _bindCancel(bound) {
         if (bound === this._cancelBound) return;
+        this._cancelBound = bound;
         if (bound) {
             Main.wm.addKeybinding(
-                'cancel-recording',
-                this._settings,
-                Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
-                Shell.ActionMode.ALL,
-                this._cancelRecording.bind(this),
-            );
+                'cancel-recording', this._settings, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
+                Shell.ActionMode.ALL, () => this._onCancel());
         } else {
             Main.wm.removeKeybinding('cancel-recording');
         }
-        this._cancelBound = bound;
+    }
+
+    /** Push-to-talk used to be a mode of the toggle shortcut; give it that shortcut. */
+    _separatePushToTalk() {
+        if (!this._settings.get_boolean('push-to-talk')) return;
+        this._settings.set_strv('push-to-talk-key', this._settings.get_strv('toggle-recording'));
+        this._settings.set_strv('toggle-recording', []);
+        this._settings.reset('push-to-talk');
     }
 }

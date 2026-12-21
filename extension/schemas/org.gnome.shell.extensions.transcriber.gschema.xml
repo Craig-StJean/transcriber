@@ -3,45 +3,58 @@
   <schema id="org.gnome.shell.extensions.transcriber"
           path="/org/gnome/shell/extensions/transcriber/">
 
-    <!--
-      Type 'as' (array of strings) is required by Main.wm.addKeybinding().
-      The key is stored in dconf and editable via GNOME Settings > Keyboard
-      or the extension preferences panel.
-    -->
+    <!-- Main.wm.addKeybinding() requires type 'as' for shortcuts. -->
     <key name="toggle-recording" type="as">
       <default><![CDATA[['<Super>apostrophe']]]></default>
-      <summary>Toggle recording</summary>
-      <description>Accelerator to start or stop a recording session</description>
+      <summary>Start or stop recording</summary>
+    </key>
+
+    <key name="push-to-talk-key" type="as">
+      <default><![CDATA[[]]]></default>
+      <summary>Push-to-talk</summary>
+      <description>Records for as long as it is held down.</description>
     </key>
 
     <key name="cancel-recording" type="as">
       <default><![CDATA[['Escape']]]></default>
-      <summary>Cancel recording</summary>
-      <description>Accelerator to cancel an in-progress recording or transcription. Only grabbed while one is in progress, so it does not steal the key from other applications the rest of the time.</description>
+      <summary>Cancel</summary>
+      <description>Drops the recording or transcription in progress. Only grabbed while there is one, so other applications keep the key the rest of the time.</description>
     </key>
 
     <key name="repaste-last" type="as">
       <default><![CDATA[[]]]></default>
-      <summary>Re-paste last transcription</summary>
-      <description>Accelerator to paste (or type, with direct injection) the most recent transcription again. Unbound by default.</description>
+      <summary>Paste the last text again</summary>
+    </key>
+
+    <key name="recover-last" type="as">
+      <default><![CDATA[[]]]></default>
+      <summary>Recover the last recording</summary>
+      <description>Transcribes the most recent recording that was cancelled, failed or was interrupted.</description>
+    </key>
+
+    <key name="overlay-position" type="s">
+      <choices>
+        <choice value="bottom"/>
+        <choice value="top"/>
+      </choices>
+      <default>'bottom'</default>
+      <summary>Edge of the screen the overlay is shown at</summary>
+    </key>
+
+    <key name="overlay-monitor" type="s">
+      <choices>
+        <choice value="primary"/>
+        <choice value="focused"/>
+      </choices>
+      <default>'primary'</default>
+      <summary>Screen the overlay is shown on</summary>
+      <description>The primary screen, or the one with the focused window.</description>
     </key>
 
     <key name="push-to-talk" type="b">
       <default>false</default>
-      <summary>Push-to-talk</summary>
-      <description>Record only while the toggle-recording shortcut is held: pressing it starts recording and releasing it stops. Release is detected from the shortcut's modifier keys, so the shortcut must include a modifier (e.g. Super); without one, the shortcut toggles as usual.</description>
-    </key>
-
-    <key name="auto-paste" type="b">
-      <default>false</default>
-      <summary>Auto-paste after transcription</summary>
-      <description>Automatically paste the transcription result into the focused window. Terminals receive Ctrl+Shift+V; all other windows receive Ctrl+V.</description>
-    </key>
-
-    <key name="direct-injection" type="b">
-      <default>false</default>
-      <summary>Direct text injection</summary>
-      <description>Type text directly into the focused window instead of pasting from clipboard.</description>
+      <summary>Replaced by push-to-talk-key</summary>
+      <description>If true, the extension moves the toggle-recording shortcut to push-to-talk-key and resets this.</description>
     </key>
 
   </schema>
