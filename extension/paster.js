@@ -21,6 +21,8 @@ const FOCUS_SETTLE_MS   = 120;
 const CLIPBOARD_SETTLE_MS = 50;
 /** The app reads the clipboard some time after the paste keys; nothing tells us when. */
 const RESTORE_AFTER_MS  = 1500;
+/** At least this long between two pastes, or the first would paste the second's text. */
+const PASTE_GAP_MS      = 400;
 /** Between committed text and key presses, which reach the window by different routes. */
 const TYPE_PAUSE_MS     = 20;
 
@@ -71,7 +73,11 @@ export class Paster {
     constructor(scope) {
         this._scope    = scope;
         this._windows  = new Set();
-        this._keyboard = null;
+        // Made now rather than for the first paste: with no other keyboard
+        // attached, windows only start listening once this one appears.
+        this._keyboard = Clutter.get_default_backend().get_default_seat()
+            .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        this._pastedAt = 0;      // monotonic microseconds
         this._restore  = null;   // { saved, ours, timer } while a paste is being served
 
         this._selection   = global.display.get_selection();
@@ -224,6 +230,7 @@ export class Paster {
     }
 
     async _paste(win, text, shiftPasteApps, restore) {
+        await this._scope.until(() => GLib.get_monotonic_time() - this._pastedAt > PASTE_GAP_MS * 1000);
         await this._readyForKeys(win);
         // While an earlier paste is still being served the clipboard holds our
         // own text; what the user had is what that paste saved.
@@ -234,6 +241,7 @@ export class Paster {
         await this._readyForKeys(win);
 
         this._pressPaste(needsShiftPaste(win.get_wm_class() ?? '', shiftPasteApps));
+        this._pastedAt = GLib.get_monotonic_time();
         if (saved) {
             this._restore = {
                 saved, ours,
@@ -260,7 +268,8 @@ export class Paster {
             const type = types.find(t => t === 'image/png') ?? types.find(t => t.startsWith('image/')) ?? types[0];
             if (!type) return null;
             clipboard.get_content(CLIPBOARD, type, (_c, bytes) => {
-                result = bytes?.get_size() ? { type, bytes } : null;
+                // The bytes are only ours during this call.
+                result = bytes?.get_size() ? { type, data: bytes.toArray() } : null;
                 done = true;
             });
         }
@@ -275,10 +284,10 @@ export class Paster {
 
     _finishRestore() {
         if (this._restoreIsOurs()) {
-            const { text, type, bytes } = this._restore.saved;
+            const { text, type, data } = this._restore.saved;
             const clipboard = St.Clipboard.get_default();
-            if (bytes) clipboard.set_content(CLIPBOARD, type, bytes);
-            else       clipboard.set_text(CLIPBOARD, text);
+            if (data) clipboard.set_content(CLIPBOARD, type, new GLib.Bytes(data));
+            else      clipboard.set_text(CLIPBOARD, text);
         }
         this._dropRestore();
     }
@@ -290,18 +299,12 @@ export class Paster {
 
     // ── Keyboard ─────────────────────────────────────────────────────────────
 
-    _device() {
-        this._keyboard ??= Clutter.get_default_backend().get_default_seat()
-            .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
-        return this._keyboard;
-    }
-
     _latinLayout() {
         return hasLatinKeys(getInputSourceManager().currentSource?.xkbId ?? 'us');
     }
 
     _pressPaste(shift) {
-        const device = this._device();
+        const device = this._keyboard;
         const [send, ctrl, shiftKey, v] = this._latinLayout()
             ? ['notify_keyval', Clutter.KEY_Control_L, Clutter.KEY_Shift_L, Clutter.KEY_v]
             : ['notify_key', EV_LEFTCTRL, EV_LEFTSHIFT, EV_V];
@@ -319,7 +322,7 @@ export class Paster {
     }
 
     _tap(keyval) {
-        const device = this._device();
+        const device = this._keyboard;
         try {
             device.notify_keyval(GLib.get_monotonic_time(), keyval, Clutter.KeyState.PRESSED);
         } finally {

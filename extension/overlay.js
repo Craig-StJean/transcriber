@@ -2,13 +2,13 @@ import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
+import { MonitorConstraint } from 'resource:///org/gnome/shell/ui/layout.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import { elapsed } from './text.js';
 
 const N_BARS       = 8;
 const DIM          = 60;
-const EDGE_MARGIN  = 100;
 const CLOCK_TICK_MS = 250;
 const FADE_IN_MS   = 120;
 const FADE_OUT_MS  = 400;
@@ -22,6 +22,7 @@ export class RecordingOverlay {
     constructor(scope, settings) {
         this._scope    = scope;
         this._settings = settings;
+        this._area     = null;   // covers the monitor, so that it lays out the box
         this._box      = null;
         this._hideId   = 0;
         this._clockId  = 0;
@@ -34,7 +35,7 @@ export class RecordingOverlay {
     recording(startedAt) {
         if (!this._prepare()) return;
         this._label.hide();
-        this._bars.show();
+        this._meter.show();
         this.setLevel(0);
         this._clock.visible = startedAt !== null;
         if (startedAt === null) return;
@@ -48,8 +49,7 @@ export class RecordingOverlay {
     /** Show a message until something else is shown. */
     status(message) {
         if (!this._prepare()) return;
-        this._bars.hide();
-        this._clock.hide();
+        this._meter.hide();
         this._label.text = message;
         this._label.show();
     }
@@ -94,8 +94,8 @@ export class RecordingOverlay {
 
     destroy() {
         this._stopTimers();
-        this._box?.destroy();
-        this._box = this._bars = this._clock = this._label = null;
+        this._area?.destroy();
+        this._area = this._monitor = this._box = this._meter = this._bars = this._clock = this._label = null;
     }
 
     // ── internals ────────────────────────────────────────────────────────────
@@ -110,25 +110,28 @@ export class RecordingOverlay {
     _prepare() {
         this._stopTimers();
         if (!Main.layoutManager.primaryMonitor) return false;
-        if (!this._box) {
-            this._build();
-        } else {
+        if (this._box) {
             this._box.remove_all_transitions();
-            if (this._placed) this._box.opacity = 255;
+            this._box.opacity = 255;
+        } else {
+            this._build();
         }
+        this._place();
         return true;
     }
 
     _build() {
-        this._box = new St.BoxLayout({
+        // Not a horizontal St.BoxLayout: that wouldn't grow for a wrapped label.
+        this._box = new St.Widget({
             style_class: 'transcriber-overlay',
-            reactive: false,
-            // Until the first allocation says how big it is and so where it goes.
-            opacity: 0,
+            layout_manager: new Clutter.BinLayout(),
+            x_align: Clutter.ActorAlign.CENTER,
+            x_expand: true,
+            y_expand: true,
         });
-        this._placed = false;
 
-        this._bars = new St.BoxLayout({ style_class: 'transcriber-bars', y_align: Clutter.ActorAlign.CENTER });
+        this._meter = new St.BoxLayout({ style_class: 'transcriber-meter' });
+        this._bars  = new St.BoxLayout({ style_class: 'transcriber-bars', y_align: Clutter.ActorAlign.CENTER });
         for (let i = 0; i < N_BARS; i++)
             this._bars.add_child(new St.Widget({ style_class: 'transcriber-bar', opacity: DIM }));
 
@@ -141,42 +144,32 @@ export class RecordingOverlay {
             ellipsize: Pango.EllipsizeMode.NONE,
         });
 
-        this._box.add_child(this._bars);
-        this._box.add_child(this._clock);
+        this._meter.add_child(this._bars);
+        this._meter.add_child(this._clock);
+        this._box.add_child(this._meter);
         this._box.add_child(this._label);
-        Main.uiGroup.add_child(this._box);
 
-        // The size changes with the message. Monitors may change too, which
-        // moves the box the next time it is shown.
-        this._box.connect('notify::allocation', () => this._place());
-    }
+        this._monitor = new MonitorConstraint({ primary: true });
+        this._area    = new St.Widget({
+            style_class: 'transcriber-area', layout_manager: new Clutter.BinLayout(), reactive: false,
+        });
+        this._area.add_constraint(this._monitor);
+        this._area.add_child(this._box);
+        Main.uiGroup.add_child(this._area);
 
-    _monitor() {
-        const { monitors, primaryMonitor } = Main.layoutManager;
-        if (this._settings.get_string('overlay-monitor') !== 'focused')
-            return primaryMonitor;
-        const index = global.display.focus_window?.get_monitor() ?? global.display.get_current_monitor();
-        return monitors[index] ?? primaryMonitor;
+        if (St.Settings.get().enable_animations) {
+            this._box.opacity = 0;
+            this._box.ease({ opacity: 255, duration: FADE_IN_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD });
+        }
     }
 
     _place() {
-        const { width, height } = this._box;
-        const monitor = this._monitor();
-        if (width <= 0 || height <= 0 || !monitor) return;
-        const x = monitor.x + Math.round((monitor.width - width) / 2);
-        const y = this._settings.get_string('overlay-position') === 'top'
-            ? monitor.y + EDGE_MARGIN
-            : monitor.y + monitor.height - EDGE_MARGIN - height;
-        // Moving the box changes its allocation, so this runs once more after it.
-        if (x !== this._box.x || y !== this._box.y)
-            this._box.set_position(x, y);
+        const top = this._settings.get_string('overlay-position') === 'top';
+        this._box.y_align = top ? Clutter.ActorAlign.START : Clutter.ActorAlign.END;
 
-        if (this._placed) return;
-        this._placed = true;
-        if (St.Settings.get().enable_animations) {
-            this._box.ease({ opacity: 255, duration: FADE_IN_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD });
-        } else {
-            this._box.opacity = 255;
-        }
+        if (this._settings.get_string('overlay-monitor') === 'focused')
+            this._monitor.index = global.display.focus_window?.get_monitor() ?? global.display.get_current_monitor();
+        else
+            this._monitor.primary = true;
     }
 }
