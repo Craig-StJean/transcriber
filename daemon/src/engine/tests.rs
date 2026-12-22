@@ -427,16 +427,22 @@ async fn nothing_is_recorded_that_could_not_be_transcribed() {
     w.until_state("Done").await;
 }
 
-// ── Live segments ────────────────────────────────────────────────────────────
+// ── Segments ────────────────────────────────────────────────────────────────
 
 /// Three segments' worth of speech with pauses.
 fn long_talk() -> Vec<i16> {
-    [talk(16.0), hush(1.0), talk(16.0), hush(1.0), talk(3.0)].concat()
+    [talk(26.0), hush(1.0), talk(26.0), hush(1.0), talk(3.0)].concat()
+}
+
+fn splitting() -> transcriber_core::config::Config {
+    let mut cfg = config();
+    cfg.transcription.split_secs = 25;
+    cfg
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn finished_phrases_are_transcribed_while_recording() {
-    let w = World::new(config());
+    let w = World::new(splitting());
     // The first answer takes longest, and must still come first.
     let mut n = 0;
     w.on_speech(move |_| {
@@ -452,14 +458,14 @@ async fn finished_phrases_are_transcribed_while_recording() {
     assert_eq!(w.told()[2], "text:Part one is here now. Part two. Part three.");
     let asked = w.requests();
     assert_eq!(asked.len(), 3);
-    assert!(asked.iter().all(|r| r.clip.secs() < 18.0));
+    assert!(asked.iter().all(|r| r.clip.secs() < 28.0));
     let row = &w.store.query("", 1, 0).unwrap()[0];
-    assert!(row.duration_ms.unwrap() >= 37_000, "the whole recording is kept");
+    assert!(row.duration_ms.unwrap() >= 57_000, "the whole recording is kept");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_segment_knows_what_came_before() {
-    let mut cfg = config();
+    let mut cfg = splitting();
     cfg.vocabulary.terms = vec!["AccuDose".into()];
     let w = World::new(cfg);
     let mut n = 0;
@@ -473,7 +479,7 @@ async fn a_segment_knows_what_came_before() {
         }
     });
     w.engine.start().await.unwrap();
-    w.mic.hears(&[talk(16.0), hush(1.0)].concat());
+    w.mic.hears(&[talk(26.0), hush(1.0)].concat());
     w.until("the first segment", |w| w.requests().len() == 1).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     w.mic.hears(&talk(3.0));
@@ -485,7 +491,7 @@ async fn a_segment_knows_what_came_before() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_failed_segment_means_sending_the_whole() {
-    let w = World::new(config());
+    let w = World::new(splitting());
     w.on_speech(|r| if r.clip.secs() > 30.0 { says("All of it.") } else { (0, Err(unreachable())) });
     w.record(&long_talk()).await;
     w.until_state("Done").await;
@@ -500,10 +506,8 @@ async fn one_failed_segment_means_sending_the_whole() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn without_live_there_is_one_request() {
-    let mut cfg = config();
-    cfg.transcription.live = false;
-    let w = World::new(cfg);
+async fn unless_asked_to_split_there_is_one_request() {
+    let w = World::new(config());
     w.record(&long_talk()).await;
     w.until_state("Done").await;
     assert_eq!(w.requests().len(), 1);

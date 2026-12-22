@@ -65,9 +65,26 @@ pub fn build(saver: &AutoSaver) -> adw::PreferencesPage {
 
     let live = ui::switch_row(
         "Transcribe while recording",
-        "Finished phrases are transcribed as you speak, so there is less to wait for at the end",
+        "Audio is sent as you speak, so there is less to wait for at the end",
     );
     saver.view(bind::switch(saver, &live, |c| c.transcription.live, |c, v| c.transcription.live = v));
+    let split = ui::spin_row(
+        "Split long recordings",
+        "Transcribe pieces of at least this many seconds as you speak. Less to wait for, but each piece uses up a request. 0 is off.",
+        0.0..=600.0,
+        5.0,
+        0,
+    );
+    saver.view(bind::spin(saver, &split, |c| c.transcription.split_secs.into(), |c, v| c.transcription.split_secs = v as u32));
+    // Each provider has use for only one of the two.
+    saver.view({
+        let (live, split) = (live.clone(), split.clone());
+        move |c| {
+            let streams = c.transcriber().is_some_and(|(_, p)| p.kind.streams());
+            live.set_visible(streams);
+            split.set_visible(!streams);
+        }
+    });
 
     service.add(&provider);
     service.add(&trouble);
@@ -75,5 +92,6 @@ pub fn build(saver: &AutoSaver) -> adw::PreferencesPage {
     let speech = group("Speech", "");
     speech.add(&language);
     speech.add(&live);
+    speech.add(&split);
     page(&[&service, &speech])
 }

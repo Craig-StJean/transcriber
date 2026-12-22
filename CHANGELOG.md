@@ -19,7 +19,7 @@ A rebuild of everything between the hotkey and the text.
 ### New
 
 - Recordings are written to disk as you speak. Cancelled, failed and interrupted ones can be recovered with `transcriber recover` or from the history.
-- Finished phrases are transcribed while you are still talking, so there is less to wait for at the end.
+- Long recordings can be transcribed in pieces while you are still talking (`transcription.split_secs`). Off by default, because each piece uses up a request.
 - A fallback provider for when the main one can't be reached, and offline transcription with whisper.cpp.
 - Pasting is built in. It goes to the window you started in and restores your clipboard.
 - Polishing styles for each app.

@@ -47,9 +47,13 @@ pub struct Transcription {
     pub fallback: String,
     /// Language hint, e.g. "en"; `None` to detect.
     pub language: Option<String>,
-    /// Transcribe finished phrases while still recording, so only the last
-    /// one is left to wait for.
+    /// Stream the audio while still recording. Only for providers that can
+    /// (`Kind::streams`); the others go by `split_secs`.
     pub live:     bool,
+    /// Transcribe a recording in pieces of at least this many seconds while
+    /// it goes on, so only the last one is left to wait for. Every piece is a
+    /// request, and providers limit those. 0 sends the whole at the end.
+    pub split_secs: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,7 +186,7 @@ impl Default for Config {
 
 impl Default for Transcription {
     fn default() -> Self {
-        Self { provider: "groq".into(), fallback: String::new(), language: Some("en".into()), live: true }
+        Self { provider: "groq".into(), fallback: String::new(), language: Some("en".into()), live: true, split_secs: 0 }
     }
 }
 

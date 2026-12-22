@@ -18,8 +18,8 @@ Front ends are thin. They draw what the daemon says, put the text where it says,
 
 1. **Start.** `Toggle` or `StartRecording`. The daemon opens the microphone and writes audio to `spool/<session>.wav` as it arrives, so a crash loses nothing.
 2. **App.** On `State { Recording }` the front end looks up the focused window and calls `SetSessionApp(session, window class)`. This picks the polishing style. The front end remembers the window itself for delivery.
-3. **Live transcription.** With `transcription.live`, audio is cut at natural pauses once a segment is long enough, and each finished segment is transcribed while recording goes on. Streaming providers (Deepgram) get the audio directly instead.
-4. **Stop.** By hotkey, by silence (`recording.auto_stop`), or at `recording.max_secs`. Only the last segment is left to transcribe. If any segment failed, the whole recording is sent in one piece; if the provider can't be reached, it goes to `transcription.fallback`.
+3. **Transcribing meanwhile.** With `transcription.live`, streaming providers (Deepgram) get the audio as it is recorded. For the others, `transcription.split_secs` cuts it at natural pauses into segments of at least that many seconds, each transcribed while recording goes on. It is 0 (off) by default, because every segment is a request and [Groq limits those](groq-limits.md).
+4. **Stop.** By hotkey, by silence (`recording.auto_stop`), or at `recording.max_secs`. What hasn't been transcribed yet is sent: the whole recording, or the last segment. If any segment failed, the whole recording is sent in one piece; if the provider can't be reached, it goes to `transcription.fallback`.
 5. **Polish.** One pass over the whole text. On timeout, error, an empty or cut-off reply, the raw transcript is used. A finished transcript is never lost to polishing.
 6. **History**, then **`Text`**. The row is saved before the text is announced.
 7. **Delivery.** The front end delivers and calls `ReportDelivery`.

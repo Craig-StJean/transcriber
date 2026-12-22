@@ -33,8 +33,8 @@ pub struct Plan {
     /// Silence that ends the recording, counted once speech was heard.
     pub auto_stop:  Option<f32>,
     pub max_secs:   Option<u32>,
-    /// Report segments as they are finished.
-    pub cut:        bool,
+    /// Report segments of at least this many seconds as they are finished.
+    pub cut:        Option<f32>,
     /// Pass everything on as it comes in; the end of the channel is the end
     /// of the recording.
     pub stream:     Option<UnboundedSender<Vec<i16>>>,
@@ -148,7 +148,7 @@ impl State<'_> {
             let _ = self.reports.send(Report::Level(rms(&self.unreported)));
             self.unreported.clear();
         }
-        if self.plan.cut {
+        if self.plan.cut.is_some() {
             if let Some((range, speech_secs)) = self.cutter.cut(self.samples.len(), &self.detector) {
                 let _ = self.reports.send(Report::Segment(Segment { samples: self.samples[range].to_vec(), speech_secs }));
             }
@@ -194,7 +194,7 @@ fn run(plan: Plan, mic: &dyn Microphone, feed: Feed, rx: &mpsc::Receiver<Input>,
         samples:    Vec::with_capacity(plan.rate as usize * 60),
         spool,
         detector:   Detector::new(plan.rate),
-        cutter:     Cutter::new(plan.rate),
+        cutter:     Cutter::new(plan.rate, plan.cut.unwrap_or_default()),
         unreported: Vec::new(),
         asked:      false,
         plan:       &plan,

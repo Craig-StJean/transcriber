@@ -44,6 +44,8 @@ Learned the hard way:
 
 Polishing has no such limit and always gets the full vocabulary, or it "corrects" unusual names away.
 
+Groq's request limits, and what they mean for cutting recordings into segments, are in [docs/groq-limits.md](docs/groq-limits.md).
+
 ## Desktops
 
 - GNOME has no wlr-layer-shell, so the overlay can't run there and exits cleanly; the extension does its job.

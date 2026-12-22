@@ -19,6 +19,9 @@ use crate::recorder::{self, Control, Plan, Recording, Report, Segment};
 
 /// Recordings shorter than this are accidental key presses.
 pub const MIN_SECS: f32 = 0.3;
+/// `transcription.split_secs` below this would cost requests for nothing:
+/// Groq bills at least 10 s for each.
+const MIN_SPLIT_SECS: u32 = 10;
 /// Digital silence for this long means a muted microphone. A shorter one may
 /// just not have picked anything up yet.
 const MUTED_MS: i64 = 2000;
@@ -140,7 +143,9 @@ impl Session {
             rate:       cfg.recording.sample_rate,
             auto_stop:  cfg.recording.auto_stop.then_some(cfg.recording.auto_stop_secs as f32),
             max_secs:   Some(cfg.recording.max_secs).filter(|&s| s > 0),
-            cut:        cfg.transcription.live && live.is_some() && !streams,
+            cut:        Some(cfg.transcription.split_secs)
+                .filter(|&s| s > 0 && live.is_some() && !streams)
+                .map(|s| s.max(MIN_SPLIT_SECS) as f32),
             stream:     audio,
             spool:      self.spool_path(),
             cues:       cfg.recording.cues.then(|| parts.cues.clone()),

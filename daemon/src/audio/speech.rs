@@ -132,14 +132,13 @@ pub struct Cutter {
     speech:  f32,
 }
 
-/// Shorter segments cost more requests and give Whisper less context.
-pub const MIN_SEGMENT_SECS: f32 = 15.0;
 /// Pauses this long come 17 times a minute in real dictation.
 const PAUSE_SECS: f32 = 0.6;
 
 impl Cutter {
-    pub fn new(rate: u32) -> Self {
-        Self { min_len: (rate as f32 * MIN_SEGMENT_SECS) as usize, rate, start: 0, speech: 0.0 }
+    /// Segments last at least `min_secs`.
+    pub fn new(rate: u32, min_secs: f32) -> Self {
+        Self { min_len: (rate as f32 * min_secs) as usize, rate, start: 0, speech: 0.0 }
     }
 
     /// The segment that ends now, if this is a good moment for a cut: its
@@ -274,10 +273,10 @@ pub mod tests {
     #[test]
     fn cuts_fall_in_pauses_once_a_segment_is_long_enough() {
         let mut d = Detector::new(RATE);
-        let mut c = Cutter::new(RATE);
+        let mut c = Cutter::new(RATE, 25.0);
         let audio = [
             speech(5.0, 0.05, 0.0), noise(1.0, 0.0),                          // too early to cut
-            speech(11.0, 0.05, 0.0), noise(0.3, 0.0), speech(2.0, 0.05, 0.0), // too short a pause
+            speech(21.0, 0.05, 0.0), noise(0.3, 0.0), speech(2.0, 0.05, 0.0), // too short a pause
             noise(1.0, 0.0), speech(3.0, 0.05, 0.0),
         ].concat();
         let (mut len, mut cuts) = (0, Vec::new());
@@ -288,7 +287,7 @@ pub mod tests {
         }
         assert_eq!(cuts.len(), 1);
         let at = cuts[0].0.end as f32 / RATE as f32;
-        assert!(at > 19.3 && at < 20.3, "cut at {at}, outside the pause");
+        assert!(at > 29.3 && at < 30.3, "cut at {at}, outside the pause");
         assert_eq!(c.rest(&d).0, cuts[0].0.end);
         assert!(c.rest(&d).1 > 1.0);
     }
@@ -296,8 +295,8 @@ pub mod tests {
     #[test]
     fn silence_alone_is_never_cut_off() {
         let mut d = Detector::new(RATE);
-        d.feed(&noise(20.0, 0.0));
-        assert!(Cutter::new(RATE).cut(20 * RATE as usize, &d).is_none());
+        d.feed(&noise(40.0, 0.0));
+        assert!(Cutter::new(RATE, 25.0).cut(40 * RATE as usize, &d).is_none());
     }
 
     #[test]

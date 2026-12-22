@@ -184,6 +184,7 @@ The settings app writes `~/.config/transcriber/config.json`. You can edit it too
 - **Providers.** `groq`, `gemini`, `deepgram`, `custom` and `offline` are built in; add others under any name. `gemini` only polishes; `deepgram` and `offline` only transcribe. `url` is the API's base address.
 - **Fallback.** Used when the main provider can't be reached.
 - **Language.** A hint. `null` detects it.
+- **Splitting.** A recording is sent in one request when you stop. `transcription.split_secs` sends it in pieces of at least that many seconds while you speak, which saves a little waiting but uses more requests ([Groq's limits](docs/groq-limits.md)). 25 suits Whisper.
 - **Polishing.** Fixes punctuation and misheard words. If it fails or takes longer than `timeout_secs` (8), you get the text as transcribed.
 - **Styles.** The first one matching the window's class applies: polish differently there, or not at all. `*` matches anything.
 - **Vocabulary.** Names and jargon to spell your way. Whisper only takes about 224 tokens of hints, so put the most important terms first; polishing always sees them all.
