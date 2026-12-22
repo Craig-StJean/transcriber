@@ -291,9 +291,16 @@ in {
     home.activation.transcriberMergeConfig = lib.mkIf (cfg.config != null)
       (lib.hm.dag.entryAfter [ "writeBoundary" ] ''
         run ${lib.getExe mergeConfig} ${lib.escapeShellArg configDir} ${declaredFile}
-        # A running daemon picks the change up; a stopped one isn't started.
-        run --silence ${pkgs.systemd}/bin/busctl --user --auto-start=no call \
-          org.transcriber.Daemon /org/transcriber/Daemon org.transcriber.Daemon ReloadConfig || true
+        # A running daemon picks the change up; a stopped one isn't started. On
+        # an upgrade from 0.1 the old daemon is still the one running, and it
+        # must not look: it would replace the new format with its own defaults.
+        # It has no Toggle, and systemd is about to restart it anyway.
+        if ${pkgs.systemd}/bin/busctl --user --auto-start=no introspect \
+            org.transcriber.Daemon /org/transcriber/Daemon org.transcriber.Daemon 2>/dev/null \
+            | ${pkgs.gnugrep}/bin/grep '^\.Toggle ' >/dev/null; then
+          run --silence ${pkgs.systemd}/bin/busctl --user --auto-start=no call \
+            org.transcriber.Daemon /org/transcriber/Daemon org.transcriber.Daemon ReloadConfig || true
+        fi
       '');
   };
 }
